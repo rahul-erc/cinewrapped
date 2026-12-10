@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: cinewrapped-api
+    runtime: docker
+    plan: starter
+    region: singapore
+    healthCheckPath: /api/meta
+    disk:
+      name: cinewrapped-data
+      mountPath: /var/data
+      sizeGB: 2
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: SESSION_IDLE_TIMEOUT_SECONDS
+        value: "1800"
+      - key: DB_PATH
+        value: /var/data/cinewrapped.db
+      - key: AVATARS_DIR
+        value: /var/data/avatars
+      - key: TMDB_API_KEY
+        sync: false

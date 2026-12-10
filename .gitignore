@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & local secrets
+.env
+.env.local
+data/.jwt_secret
+
+# User-uploaded avatars (keep local runtime uploads out of git)
+data/avatars/*
+!data/avatars/.gitkeep
+
+# Build / archives / platform files
+.vercel/
+*.zip
+.DS_Store
+Thumbs.db

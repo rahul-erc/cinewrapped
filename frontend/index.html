@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en" data-accent="crimson">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CineWrapped — Movie Tracker</title>
+  <meta name="description" content="CineWrapped movie tracker for new releases, upcoming films, BookMyShow & District ticket sync, watchlist, custom lists, 5-star ratings, theatre visits, and ticket spend." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;1,500;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Righteous&family=Unbounded:wght@700;800;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css?v=11" />
+</head>
+<body>
+  <!-- Sticky Top Navigation Bar -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <button type="button" class="brand" id="nav-brand" data-nav="movies" aria-label="CineWrapped Home">
+        <span class="brand-wordmark">
+          <span class="brand-cine">Cine</span><span class="brand-wrapped">Wrapped</span>
+        </span>
+      </button>
+
+      <nav class="nav-links" aria-label="Primary Navigation" id="primary-nav">
+        <button type="button" class="nav-btn active" data-nav="movies" id="nav-movies">Movies</button>
+        <button type="button" class="nav-btn" data-nav="watchlist" id="nav-watchlist">
+          Watchlist <span class="nav-pill-count" id="nav-watchlist-count" hidden>0</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="diary" id="nav-diary">Diary &amp; Spend</button>
+        <button type="button" class="nav-btn" data-nav="lists" id="nav-lists">Lists</button>
+        <button type="button" class="nav-btn nav-btn-wrapped" data-nav="wrapped" id="nav-wrapped">
+          Wrapped <span class="nav-wrapped-pill" id="nav-wrapped-pill" hidden></span>
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <!-- Expanding Top-Bar Search Trigger -->
+        <button type="button" class="nav-search-btn" id="open-search-btn" aria-label="Search movies and filters">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <span class="nav-search-label">Search</span>
+          <kbd class="nav-search-kbd">/</kbd>
+        </button>
+
+        <!-- Pure OLED Black Constant + 3 Curated Cinema Accents (Red, Orange, Gold) -->
+        <div class="accent-switcher" role="group" aria-label="Accent color on black theme" title="Switch accent color (pure black theme)">
+          <button type="button" class="accent-dot active" data-set-accent="crimson" aria-label="Cinema Crimson Red accent" title="Cinema Crimson Red"></button>
+          <button type="button" class="accent-dot" data-set-accent="ember" aria-label="Ember Orange accent" title="Ember Orange"></button>
+          <button type="button" class="accent-dot" data-set-accent="gold" aria-label="Cinema Gold accent" title="Cinema Gold"></button>
+        </div>
+
+        <div class="auth-slot" id="auth-slot"></div>
+      </div>
+    </div>
+
+    <nav class="mobile-nav" aria-label="Mobile Navigation" id="mobile-nav">
+      <button type="button" class="mobile-nav-btn active" data-nav="movies">Movies</button>
+      <button type="button" class="mobile-nav-btn" data-nav="watchlist">Watchlist</button>
+      <button type="button" class="mobile-nav-btn" data-nav="diary">Diary</button>
+      <button type="button" class="mobile-nav-btn" data-nav="lists">Lists</button>
+      <button type="button" class="mobile-nav-btn mobile-nav-wrapped" data-nav="wrapped">Wrapped</button>
+    </nav>
+  </header>
+
+  <!-- Focused Search, Filters & Live Results Popup (Greys Out Background Behind It) -->
+  <div class="search-overlay" id="search-overlay" hidden role="dialog" aria-modal="true" aria-label="Search movies, actors, and filters">
+    <div class="search-overlay-shell" id="search-overlay-shell">
+      <div class="search-overlay-top">
+        <div class="search-expanded-box">
+          <svg class="search-expanded-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            type="search"
+            id="overlay-search-input"
+            class="search-expanded-input"
+            placeholder="Search any movie, actor, or director across cinema…"
+            autocomplete="off"
+            aria-autocomplete="list"
+            aria-controls="overlay-suggest-list"
+          />
+          <button type="button" class="btn btn-ghost btn-sm" id="overlay-clear-query" hidden>Clear</button>
+          <button type="button" class="search-overlay-close" id="close-search-overlay" aria-label="Close search">Close · Esc</button>
+        </div>
+
+        <!-- Instant Pop-Down Live Suggestions as You Type -->
+        <div class="overlay-suggest-panel" id="overlay-suggest-panel" hidden>
+          <div class="overlay-suggest-header">
+            <span id="overlay-suggest-status">Matching Films</span>
+            <span class="field-hint">Click any film for details, or press Enter for full poster grid below</span>
+          </div>
+          <div class="overlay-suggest-list" id="overlay-suggest-list" role="listbox"></div>
+        </div>
+
+        <!-- All Filters (Including Actor Filter & Sort by Actor) Stay Bright in Popup -->
+        <form class="overlay-filters-card" id="overlay-filter-form">
+          <div class="overlay-filters-grid">
+            <div class="field">
+              <label for="of-actor">Actor / Lead Cast</label>
+              <input type="text" class="input" id="of-actor" list="actor-suggestions" placeholder="e.g. Prabhas, Vijay, SRK…" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="of-language">Language</label>
+              <select class="select" id="of-language"></select>
+            </div>
+            <div class="field">
+              <label for="of-country">Country</label>
+              <select class="select" id="of-country"></select>
+            </div>
+            <div class="field">
+              <label for="of-industry">Cinema / Industry</label>
+              <select class="select" id="of-industry"></select>
+            </div>
+            <div class="field">
+              <label for="of-year">Release Year</label>
+              <input type="number" class="input" id="of-year" min="1920" max="2030" placeholder="e.g. 2025" />
+            </div>
+            <div class="field">
+              <label for="of-date-from">Date From</label>
+              <input type="date" class="input" id="of-date-from" />
+            </div>
+            <div class="field">
+              <label for="of-date-to">Date To</label>
+              <input type="date" class="input" id="of-date-to" />
+            </div>
+            <div class="field">
+              <label for="of-sort">Sort By</label>
+              <select class="select" id="of-sort">
+                <option value="popularity">Most Popular</option>
+                <option value="release_desc">Newest Release</option>
+                <option value="release_asc">Oldest Release</option>
+                <option value="rating_desc">Highest Rated</option>
+                <option value="actor_asc">Actor / Cast (A–Z)</option>
+                <option value="actor_desc">Actor / Cast (Z–A)</option>
+                <option value="title_asc">Title A–Z</option>
+              </select>
+            </div>
+          </div>
+          <div class="overlay-filters-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="of-reset-btn">Reset Filters</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" id="of-add-movie-btn">+ Add Movie Manually</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="of-apply-btn">Search &amp; Show Results</button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Search & Filter Results Stay Right Inside This Popup! -->
+        <div class="overlay-results-panel" id="overlay-results-panel" hidden>
+          <div class="overlay-results-head">
+            <span id="overlay-results-summary">Matching Movies</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="overlay-clear-results">Clear Results</button>
+          </div>
+          <div class="overlay-results-body" id="overlay-results-body"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main SPA View Container -->
+  <main id="app-main" class="app-main" tabindex="-1">
+    <div class="loading-state">
+      <div class="cinema-loader" role="status" aria-live="polite" aria-label="Cinema Loading">
+        <span class="cinema-loader-ring" aria-hidden="true"></span>
+        <span class="cinema-loader-ring-inner" aria-hidden="true"></span>
+        <span class="cinema-loader-label">
+          <span class="cinema-loader-word">Cinema</span>
+          <span class="cinema-loader-sub">Loading</span>
+        </span>
+      </div>
+    </div>
+  </main>
+
+  <!-- Footer (Clean "Movie Tracker" Only) -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-brand">
+        <span class="brand-wordmark small">
+          <span class="brand-cine">Cine</span><span class="brand-wrapped">Wrapped</span>
+        </span>
+        <span>Movie Tracker</span>
+      </div>
+      <div class="footer-meta">
+        <span>Watchlist · Custom Lists · Theatre Spend Diary</span>
+        <a href="/docs" target="_blank" rel="noopener">API Docs</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Movie Detail & Complete Logging Modal (Renders Above Search Popup) -->
+  <div class="modal-backdrop" id="movie-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="movie-modal-title">
+    <div class="modal-sheet modal-movie" id="movie-modal-content"></div>
+  </div>
+
+  <!-- Auth Modal (Sign In / Register) -->
+  <div class="modal-backdrop" id="auth-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-sheet modal-auth" id="auth-modal-content"></div>
+  </div>
+
+  <!-- Form Modal (Profile + Picture + Password, BookMyShow/District Portals, Add Movie, Lists, Letterboxd CSV) -->
+  <div class="modal-backdrop" id="form-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="form-modal-title">
+    <div class="modal-sheet modal-form" id="form-modal-content"></div>
+  </div>
+
+  <datalist id="theatre-suggestions"></datalist>
+  <datalist id="actor-suggestions"></datalist>
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/js/app.js?v=11"></script>
+</body>
+</html>

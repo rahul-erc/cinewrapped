@@ -1,0 +1,15 @@
+[project]
+name = "cinewrapped"
+version = "10.0.0"
+description = "CineWrapped — OLED Black Movie Tracker, Rewatch Logger, BookMyShow/District Sync & Annual 7-Card 35mm Cinema Wrapped"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0.0",
+]
+
+[tool.vercel]
+entrypoint = "app.main:app"

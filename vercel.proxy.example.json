@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "outputDirectory": "frontend",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://YOUR-BACKEND-URL.onrender.com/api/:path*"
+    },
+    {
+      "source": "/posters/:path*",
+      "destination": "https://YOUR-BACKEND-URL.onrender.com/posters/:path*"
+    },
+    {
+      "source": "/docs",
+      "destination": "https://YOUR-BACKEND-URL.onrender.com/docs"
+    },
+    {
+      "source": "/openapi.json",
+      "destination": "https://YOUR-BACKEND-URL.onrender.com/openapi.json"
+    }
+  ]
+}
