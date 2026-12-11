@@ -384,6 +384,213 @@ class CineLedgerV4UnitTests(unittest.TestCase):
         self.assertEqual(persona["title"], "THE REWATCH CHAMPION")
         self.assertIn("4 repeat", persona["description"])
 
+    def test_sqlite_to_postgres_translator_and_dual_row(self) -> None:
+        from app.database import DualRow, translate_sqlite_to_postgres
+
+        # 1. DualRow supports both column name and positional int indexing + dict conversion
+        row = DualRow([("count", 42), ("title", "RRR")])
+        self.assertEqual(row[0], 42)
+        self.assertEqual(row["title"], "RRR")
+        self.assertEqual(dict(row)["count"], 42)
+
+        # 2. Placeholders, literal '?' preservation, literal '%' escaping when params present
+        sql, ret = translate_sqlite_to_postgres(
+            "UPDATE movies SET notes = 'why?', poster_url = CASE WHEN poster_url LIKE '/assets/%' THEN '' ELSE poster_url END, popularity = MAX(popularity, ?) WHERE id = ?",
+            has_params=True,
+        )
+        self.assertFalse(ret)
+        self.assertIn("'why?'", sql)
+        self.assertIn("ILIKE '/assets/%%'", sql)
+        self.assertIn("GREATEST(popularity, %s)", sql)
+        self.assertIn("WHERE id = %s", sql)
+
+        # 3. Single-arg aggregate MAX(position) stays MAX, 2-arg MAX becomes GREATEST
+        agg_sql, _ = translate_sqlite_to_postgres("SELECT COALESCE(MAX(position), 0) FROM list_items WHERE list_id = ?", has_params=True)
+        self.assertIn("MAX(position)", agg_sql)
+        self.assertNotIn("GREATEST", agg_sql)
+
+        upsert_sql, upsert_ret = translate_sqlite_to_postgres(
+            "INSERT INTO user_movie_logs (user_id, movie_id, watched) VALUES (?, ?, ?) ON CONFLICT(user_id, movie_id) DO UPDATE SET watched = MAX(user_movie_logs.watched, excluded.watched), updated_at = CURRENT_TIMESTAMP",
+            has_params=True,
+        )
+        self.assertTrue(upsert_ret)
+        self.assertIn("GREATEST(user_movie_logs.watched, excluded.watched)", upsert_sql)
+        self.assertIn("to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", upsert_sql)
+        self.assertTrue(upsert_sql.endswith("RETURNING id"))
+
+        # 4. INSERT OR IGNORE -> ON CONFLICT DO NOTHING + RETURNING id
+        ign_sql, ign_ret = translate_sqlite_to_postgres(
+            "INSERT OR IGNORE INTO watchlist (user_id, movie_id) VALUES (?, ?)",
+            has_params=True,
+        )
+        self.assertTrue(ign_ret)
+        self.assertNotIn("OR IGNORE", ign_sql)
+        self.assertIn("ON CONFLICT DO NOTHING RETURNING id", ign_sql)
+
+        # 5. COLLATE NOCASE in CASE WHEN and alias.col ORDER BY
+        order_sql, _ = translate_sqlite_to_postgres(
+            "SELECT * FROM movies ORDER BY CASE WHEN TRIM(COALESCE(cast_members, '')) = '' THEN 'zzzz' ELSE cast_members END COLLATE NOCASE ASC, m.title COLLATE NOCASE DESC",
+            has_params=False,
+        )
+        self.assertNotIn("COLLATE NOCASE", order_sql)
+        self.assertIn(
+            'LOWER(CASE WHEN TRIM(COALESCE(cast_members, \'\')) = \'\' THEN \'zzzz\' ELSE cast_members END) COLLATE "C" ASC',
+            order_sql,
+        )
+        self.assertIn('LOWER(m.title) COLLATE "C" DESC', order_sql)
+
+    def test_aws_s3_sigv4_and_db_avatar_storage_fallback(self) -> None:
+        from datetime import datetime, timezone
+        from pathlib import Path
+        import tempfile
+
+        from app.database import db_session, init_db
+        from app.storage import build_s3_sigv4_request, delete_user_avatar, load_user_avatar, save_user_avatar
+
+        # 1. Verify AWS Signature Version 4 request signing (virtual-hosted & custom endpoint path-style)
+        dt = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        url, headers = build_s3_sigv4_request(
+            "PUT",
+            "cinewrapped/avatars/user_7.jpg",
+            b"\xff\xd8\xff\xe0test-jpeg",
+            content_type="image/jpeg",
+            config={
+                "bucket": "cinewrapped-media",
+                "region": "ap-south-1",
+                "access_key": "AKIAEXAMPLE123456",
+                "secret_key": "super-secret-key-example",
+                "session_token": "",
+                "endpoint_url": "",
+                "prefix": "cinewrapped/",
+            },
+            now_utc=dt,
+        )
+        self.assertEqual(url, "https://cinewrapped-media.s3.ap-south-1.amazonaws.com/cinewrapped/avatars/user_7.jpg")
+        self.assertTrue(headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123456/20261210/ap-south-1/s3/aws4_request, "))
+        self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date", headers["Authorization"])
+        self.assertEqual(headers["x-amz-date"], "20261210T120000Z")
+        self.assertEqual(headers["Content-Type"], "image/jpeg")
+
+        # Path-style custom endpoint (e.g., Cloudflare R2 / MinIO)
+        url2, headers2 = build_s3_sigv4_request(
+            "GET",
+            "avatars/user_7.jpg",
+            config={
+                "bucket": "my.dotted.bucket",
+                "region": "auto",
+                "access_key": "AKIAEXAMPLE123456",
+                "secret_key": "super-secret-key-example",
+                "session_token": "",
+                "endpoint_url": "https://r2.example.com",
+                "prefix": "",
+            },
+            now_utc=dt,
+        )
+        self.assertEqual(url2, "https://r2.example.com/my.dotted.bucket/avatars/user_7.jpg")
+        self.assertEqual(headers2["Host"], "r2.example.com")
+
+        # 2. Verify DB users.avatar_data persistence survives missing local disk file (cold-start simulation)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "avatar_test.db"
+            init_db(db_file)
+            payload = b"\xff\xd8\xff\xe0FAKEJPEGDATA1234567890"
+            with db_session(db_file) as conn:
+                cur = conn.execute(
+                    "INSERT INTO users (name, username, email, password_hash) VALUES (?, ?, ?, ?)",
+                    ("Test User", "avatartest", "avatar@test.dev", "hash"),
+                )
+                uid = int(cur.lastrowid)
+                save_user_avatar(conn, uid, payload, f"/api/avatars/{uid}.jpg?t=1")
+
+            # Delete local cache file to simulate fresh serverless container cold start
+            from app.config import AVATARS_DIR
+            local_cache = AVATARS_DIR / f"user_{uid}.jpg"
+            if local_cache.is_file():
+                local_cache.unlink()
+
+            with db_session(db_file) as conn:
+                loaded = load_user_avatar(conn, uid)
+                self.assertEqual(loaded, payload)
+                delete_user_avatar(conn, uid)
+                self.assertIsNone(load_user_avatar(conn, uid))
+            if local_cache.is_file():
+                local_cache.unlink()
+
+    def test_gmail_oauth_encryption_state_mime_and_sync(self) -> None:
+        import base64
+        import os
+
+        from app.gmail_oauth import (
+            build_google_auth_url,
+            create_oauth_state,
+            decrypt_secret,
+            encrypt_secret,
+            extract_gmail_message_parts,
+            verify_oauth_state,
+        )
+
+        # 1. Authenticated encryption round-trip & tamper rejection
+        tok = "1//0gEXAMPLE_REFRESH_TOKEN_SECRET_VALUE"
+        ct = encrypt_secret(tok, secret="unit-test-secret")
+        self.assertTrue(ct.startswith("enc:v1:"))
+        self.assertNotIn(tok, ct)
+        self.assertEqual(decrypt_secret(ct, secret="unit-test-secret"), tok)
+        # Tampering ciphertext or wrong secret must fail safely
+        self.assertEqual(decrypt_secret(ct[:-2] + "XX", secret="unit-test-secret"), "")
+        self.assertEqual(decrypt_secret(ct, secret="different-secret"), "")
+
+        # 2. Signed OAuth state token round-trip & expiry/tamper check
+        st = create_oauth_state(42, "https://cinewrapped.vercel.app/api/integrations/gmail/callback")
+        decoded = verify_oauth_state(st)
+        self.assertIsNotNone(decoded)
+        self.assertEqual(decoded["uid"], 42)
+        self.assertIsNone(verify_oauth_state(st + "tampered"))
+        expired_st = create_oauth_state(42, "https://example.com/cb", ttl_seconds=-5)
+        self.assertIsNone(verify_oauth_state(expired_st))
+
+        # 3. Google OAuth authorization URL generation
+        old_id = os.environ.get("GOOGLE_CLIENT_ID")
+        old_sec = os.environ.get("GOOGLE_CLIENT_SECRET")
+        try:
+            os.environ["GOOGLE_CLIENT_ID"] = "test-client-id.apps.googleusercontent.com"
+            os.environ["GOOGLE_CLIENT_SECRET"] = "test-client-secret"
+            auth_url = build_google_auth_url(7, "https://cinewrapped.vercel.app")
+            self.assertIn("accounts.google.com/o/oauth2/v2/auth", auth_url)
+            self.assertIn("gmail.readonly", auth_url)
+            self.assertIn("access_type=offline", auth_url)
+            self.assertIn("cinewrapped.vercel.app%2Fapi%2Fintegrations%2Fgmail%2Fcallback", auth_url)
+        finally:
+            if old_id is None:
+                os.environ.pop("GOOGLE_CLIENT_ID", None)
+            else:
+                os.environ["GOOGLE_CLIENT_ID"] = old_id
+            if old_sec is None:
+                os.environ.pop("GOOGLE_CLIENT_SECRET", None)
+            else:
+                os.environ["GOOGLE_CLIENT_SECRET"] = old_sec
+
+        # 4. Gmail multipart MIME payload extraction (plain text + HTML fallback)
+        bms_html = "<div>Booking Confirmed<br/>Movie: Kalki 2898 AD<br/>Total Paid: &#8377;650</div>"
+        b64_html = base64.urlsafe_b64encode(bms_html.encode("utf-8")).decode("ascii").rstrip("=")
+        parsed_parts = extract_gmail_message_parts(
+            {
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": "BookMyShow Booking Confirmed"},
+                        {"name": "From", "value": "tickets@bookmyshow.com"},
+                    ],
+                    "parts": [
+                        {"mimeType": "text/html", "body": {"data": b64_html}},
+                    ],
+                }
+            }
+        )
+        self.assertEqual(parsed_parts["subject"], "BookMyShow Booking Confirmed")
+        self.assertIn("Kalki 2898 AD", parsed_parts["text"])
+        self.assertIn("₹650", parsed_parts["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

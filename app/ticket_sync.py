@@ -489,9 +489,13 @@ def get_user_portal_state(user_id: int, base_url: str = "") -> dict[str, Any]:
     gmail_script = generate_gmail_apps_script(bms_url, dist_url)
 
     connected_list = [p for p, info in portals.items() if info["connected"]]
+    from .gmail_oauth import get_gmail_connection_status
+
+    gmail_oauth = get_gmail_connection_status(user_id, base_url=base)
     return {
         "portals": portals,
         "connected_portals": connected_list,
+        "gmail_oauth": gmail_oauth,
         "events": events,
         "gmail_apps_script": gmail_script,
     }

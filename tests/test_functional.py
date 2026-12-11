@@ -513,12 +513,26 @@ class CineLedgerFunctionalTests(unittest.TestCase):
         sr, rr = self.client.request("POST", "/api/integrations/portals/district/rotate-token")
         self.assertEqual(sr, 200)
         self.assertNotEqual(rr["portals"]["district"]["sync_token"], dist_token)
+        self.assertIn("gmail_oauth", rr)
+        self.assertIn("callback_url", rr["gmail_oauth"])
         s_old, _ = self.client.request(
             "POST",
             f"/api/integrations/tickets/webhook/{dist_token}",
             json_body={"text": dist_receipt},
         )
         self.assertEqual(s_old, 404)
+
+        # 7. Built-in 1-click Gmail OAuth status exposed in /api/meta & connect endpoint checks server config cleanly
+        sm, rm = self.client.request("GET", "/api/meta")
+        self.assertEqual(sm, 200)
+        self.assertIn("gmail_oauth_configured", rm)
+        sc, rc = self.client.request("GET", "/api/integrations/gmail/connect")
+        if rm["gmail_oauth_configured"]:
+            self.assertEqual(sc, 200)
+            self.assertIn("accounts.google.com", rc["auth_url"])
+        else:
+            self.assertEqual(sc, 400)
+            self.assertIn("GOOGLE_CLIENT_ID", rc["detail"])
 
     def test_08_year_wise_stats_and_diary_spend_filter(self) -> None:
         # User already has 2025 (RRR ₹620) and 2026 (Kalki ₹980 + Stree 2 ₹720 = ₹1700) visits logged in prior tests

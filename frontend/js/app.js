@@ -1358,7 +1358,7 @@ async function renderMoviesView() {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" id="strip-register-btn">Create Account</button>
-            <button type="button" class="btn btn-secondary" id="strip-login-btn">Sign In / Demo</button>
+            <button type="button" class="btn btn-secondary" id="strip-login-btn">Sign In</button>
           </div>
         </section>
       `;
@@ -2252,7 +2252,7 @@ function renderAuthGate(title, description) {
         <p>${esc(description)}</p>
         <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn btn-primary" id="gate-register-btn">Create Account</button>
-          <button type="button" class="btn btn-secondary" id="gate-login-btn">Sign In / Demo</button>
+          <button type="button" class="btn btn-secondary" id="gate-login-btn">Sign In</button>
         </div>
       </div>
     </div>
@@ -2451,6 +2451,57 @@ async function bootstrap() {
       showToast("🎬 Logged out of cinema! Click here to relogin anytime.");
     }
   }
+
+  // Handle return from 1-Click Gmail OAuth consent flow
+  try {
+    const q = new URLSearchParams(window.location.search);
+    const gmailSyncStatus = q.get("gmail_sync");
+    if (gmailSyncStatus) {
+      const imported = Number(q.get("imported") || 0);
+      const email = q.get("email") || "";
+      const errMsg = q.get("msg") || "";
+      q.delete("gmail_sync");
+      q.delete("imported");
+      q.delete("email");
+      q.delete("msg");
+      const cleanQs = q.toString();
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ""}${window.location.hash || "#movies"}`
+      );
+      if (gmailSyncStatus === "connected") {
+        showToast(
+          imported > 0
+            ? `Gmail connected${email ? ` (${email})` : ""}! Auto-synced ${imported} ticket${imported === 1 ? "" : "s"} into your Diary.`
+            : `Gmail connected${email ? ` (${email})` : ""}! Future BookMyShow & District tickets will auto-sync.`,
+          "success"
+        );
+      } else if (gmailSyncStatus === "error") {
+        showToast(`Gmail connect failed: ${errMsg || "Please try again."}`, "error");
+      }
+    } else if (state.user && state.meta?.gmail_oauth_configured) {
+      // Silently check for newly arrived BMS / District ticket emails (rate-limited server-side to 15 min)
+      api
+        .syncGmailTickets(true)
+        .then(async (res) => {
+          if (res && !res.skipped && res.imported > 0) {
+            const yrStats = await api.getStatsSummary(state.dashboardYear).catch(() => null);
+            state.stats = yrStats?.stats || res.stats || state.stats;
+            const titles = (res.synced_titles || []).slice(0, 2).join(", ");
+            showToast(
+              `Auto-synced ${res.imported} new ticket${res.imported === 1 ? "" : "s"} from Gmail${titles ? `: ${titles}` : ""}`,
+              "success"
+            );
+            renderCurrentRoute();
+          }
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 bootstrap();
+

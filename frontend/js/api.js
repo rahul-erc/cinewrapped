@@ -146,4 +146,11 @@ export const api = {
     fd.append("portal", portal);
     return request("/api/integrations/tickets/import-eml", { method: "POST", body: fd });
   },
+
+  // 1-Click Built-In Gmail OAuth Auto-Sync
+  getGmailConnectUrl: () => request("/api/integrations/gmail/connect"),
+  syncGmailTickets: (auto = false) =>
+    request(`/api/integrations/gmail/sync${auto ? "?auto=true" : ""}`, { method: "POST" }),
+  disconnectGmail: () => request("/api/integrations/gmail/disconnect", { method: "DELETE" }),
 };
+

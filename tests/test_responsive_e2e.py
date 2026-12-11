@@ -191,11 +191,14 @@ class CineLedgerResponsiveE2ETests(unittest.TestCase):
         page.click("#close-search-overlay")
         page.wait_for_timeout(150)
 
-        # 3. Demo Login + User Pill + Profile Modal
+        # 3. Sign In with credentials (no Demo quick button) + User Pill + Profile Modal
         page.click("#header-login-btn")
-        page.wait_for_selector("#demo-login-btn")
+        page.wait_for_selector("#login-form")
+        self.assertEqual(page.locator("#demo-login-btn").count(), 0, "Demo quick-login button must be removed")
         self._assert_layout_clean(page, f"{name}:auth_modal")
-        page.click("#demo-login-btn")
+        page.fill("#login-identifier", "cinephile")
+        page.fill("#login-password", "cinema123")
+        page.click("#login-form button[type='submit']")
         page.wait_for_selector("#wrapped-dashboard .ledger-strip")
         self._assert_layout_clean(page, f"{name}:home_logged_in")
         page.select_option("#dashboard-year-select", "2025")

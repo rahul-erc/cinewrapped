@@ -1066,10 +1066,6 @@ export function openAuthModal(initialMode = "login", onAuthenticated = null) {
           </div>
           <button type="submit" class="btn btn-primary btn-lg">Sign In</button>
         </form>
-        <div class="demo-divider">or test immediately</div>
-        <button type="button" class="btn btn-secondary" id="demo-login-btn" style="width:100%;">
-          Sign in with Demo Account (@cinephile)
-        </button>
       `
           : `
         <form class="auth-form" id="register-form">
@@ -1145,16 +1141,6 @@ export function openAuthModal(initialMode = "login", onAuthenticated = null) {
           password: content.querySelector("#login-password").value,
         });
         await finishAuth(res, `Welcome back, ${res.user.name}`);
-      } catch (err) {
-        showErr(err.message);
-      }
-    });
-
-    content.querySelector("#demo-login-btn")?.addEventListener("click", async () => {
-      errBox.hidden = true;
-      try {
-        const res = await api.login({ identifier: "cinephile", password: "cinema123" });
-        await finishAuth(res, `Signed in as ${res.user.name}`);
       } catch (err) {
         showErr(err.message);
       }
@@ -1797,6 +1783,7 @@ export async function openTicketPortalsModal() {
   function render() {
     const bms = portalData.portals.bookmyshow;
     const dist = portalData.portals.district;
+    const gmail = portalData.gmail_oauth || { configured: false, connected: false, gmail_email: "", last_synced_at: "", callback_url: "" };
     const bothConnected = bms.connected && dist.connected;
     const anyConnected = bms.connected || dist.connected;
     const events = portalData.events || [];
@@ -1806,20 +1793,63 @@ export async function openTicketPortalsModal() {
       <p class="section-eyebrow" style="margin-bottom:4px;">Ticket Sync Portals</p>
       <h2 class="section-title" id="form-modal-title" style="margin-bottom:8px;">Connect BookMyShow &amp; District</h2>
       <p class="field-hint" style="margin-bottom:14px;">
-        Choose <strong>BookMyShow</strong>, <strong>District by Zomato</strong>, or <strong>both</strong> to automatically log movie title, theatre venue, show date, seats, and ₹ ticket spend into your CineWrapped Diary.
+        Connect your Gmail once and CineWrapped automatically logs movie title, theatre venue, show date, seats, and ₹ ticket spend for every <strong>BookMyShow</strong> &amp; <strong>District by Zomato</strong> booking — zero scripts or manual setup needed.
       </p>
 
-      <div class="portal-honest-note">
-        <strong>How direct sync works:</strong> BookMyShow &amp; District do not expose public third-party OAuth APIs, so CineWrapped uses your <strong>personal Auto-Sync Email Webhook</strong> (1-click Gmail trigger) plus instant receipt / <code>.eml</code> parsing — zero password sharing required.
+      <!-- 1-Click Built-In Gmail Auto-Sync Card -->
+      <div class="gmail-auto-card ${gmail.connected ? "is-connected" : ""}" id="gmail-auto-sync-card">
+        <div class="gmail-auto-head">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+              <span class="portal-brand-badge" style="background:rgba(229,9,20,0.16);border-color:rgba(229,9,20,0.45);color:#fff;">1-Click Auto-Sync</span>
+              <span class="portal-card-status ${gmail.connected ? "on" : ""}">
+                ${gmail.connected ? `Connected · ${esc(gmail.gmail_email || "Gmail")}` : gmail.configured ? "Ready to Connect" : "Admin Setup Needed"}
+              </span>
+            </div>
+            <h3 style="margin:0;font-size:1.02rem;font-weight:800;">Automatic Gmail Ticket Sync</h3>
+            <p class="field-hint" style="margin:4px 0 0;">
+              ${
+                gmail.connected
+                  ? `Scans read-only for BookMyShow &amp; District booking confirmations automatically when you open CineWrapped + daily in the background.${gmail.last_synced_at ? ` Last synced: ${esc(gmail.last_synced_at.slice(0, 16).replace("T", " "))} UTC` : ""}`
+                  : gmail.configured
+                    ? "Click once to grant read-only Gmail access. CineWrapped automatically detects every BookMyShow & District booking email — no scripts or triggers required."
+                    : "Site owner: add free GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET once in Vercel Environment Variables so every user gets 1-click Gmail auto-sync with zero manual scripts."
+              }
+            </p>
+            ${gmail.last_error ? `<p class="field-hint" style="margin:6px 0 0;color:var(--crimson);">Sync note: ${esc(gmail.last_error)}</p>` : ""}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            ${
+              gmail.connected
+                ? `
+                  <button type="button" class="btn btn-primary btn-sm" id="gmail-sync-now-btn">Sync Gmail Now</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="gmail-disconnect-btn">Disconnect</button>
+                `
+                : gmail.configured
+                  ? `<button type="button" class="btn btn-primary btn-sm" id="gmail-connect-btn">Connect Gmail Automatically</button>`
+                  : `<button type="button" class="btn btn-secondary btn-sm" id="gmail-connect-btn" disabled title="Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Vercel Environment Variables">Connect Gmail (Configure OAuth)</button>`
+            }
+          </div>
+        </div>
+        ${
+          !gmail.configured && gmail.callback_url
+            ? `
+              <div class="webhook-url-bar" style="margin-top:10px;">
+                <input type="text" class="input webhook-url-input" readonly value="${esc(gmail.callback_url)}" id="gmail-callback-url-input" aria-label="Google OAuth Callback URL" />
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-target="gmail-callback-url-input">Copy OAuth Redirect URI</button>
+              </div>
+            `
+            : ""
+        }
       </div>
 
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:14px 0 12px;">
         <span class="status-badge ${anyConnected ? "ok" : "warn"}">
           ${bothConnected ? "Both BMS & District Connected" : anyConnected ? `${portalData.connected_portals.map((k) => portalData.portals[k].short_name).join(" + ")} Connected` : "No portals connected yet"}
         </span>
         ${
           !bothConnected
-            ? `<button type="button" class="btn btn-primary btn-sm" id="connect-both-portals-btn">Connect Both BMS &amp; District</button>`
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="connect-both-portals-btn">Enable Both BMS &amp; District</button>`
             : ""
         }
       </div>
@@ -1875,15 +1905,15 @@ export async function openTicketPortalsModal() {
 
       <div class="profile-section-divider"></div>
 
-      <!-- Hands-Free Auto-Forward Webhook & Gmail Apps Script -->
-      <details class="portal-webhook-details" ${anyConnected ? "open" : ""}>
+      <!-- Advanced / Developer Fallback (Collapsed by Default) -->
+      <details class="portal-webhook-details">
         <summary class="portal-webhook-summary">
-          <span>Hands-Free Auto-Sync Setup (Personal Webhook &amp; 1-Click Gmail Script)</span>
-          <span class="field-hint">Auto-adds every future ticket</span>
+          <span>Advanced Options (Manual Webhook / iOS Shortcuts / Apps Script)</span>
+          <span class="field-hint">Optional fallback</span>
         </summary>
         <div class="portal-webhook-body">
           <p class="field-hint" style="margin:0 0 10px;">
-            Connect Gmail (via Google Apps Script), iOS Shortcuts, or Android MacroDroid to your private per-user webhook URLs below. Every new BookMyShow or District ticket email will automatically appear in your CineWrapped Diary with venue &amp; price!
+            Only needed if you prefer custom iOS Shortcuts, Android MacroDroid, Zapier, or a self-hosted Google Apps Script instead of 1-Click Gmail Auto-Sync above.
           </p>
           ${[bms, dist]
             .map(
@@ -1904,7 +1934,7 @@ export async function openTicketPortalsModal() {
             .join("")}
           <div class="field" style="margin-top:10px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <label for="gmail-apps-script-box">Ready-to-Paste Google Apps Script (Gmail Auto-Sync)</label>
+              <label for="gmail-apps-script-box">Optional Google Apps Script (Advanced)</label>
               <button type="button" class="btn btn-secondary btn-sm" data-copy-target="gmail-apps-script-box">Copy Gmail Script</button>
             </div>
             <textarea class="textarea" id="gmail-apps-script-box" rows="5" readonly style="font-family:var(--font-mono);font-size:0.73rem;">${esc(portalData.gmail_apps_script)}</textarea>
@@ -1946,6 +1976,69 @@ export async function openTicketPortalsModal() {
     `;
 
     content.querySelector("#form-modal-close")?.addEventListener("click", closePortals);
+
+    // 1-Click Automated Gmail OAuth Connect
+    content.querySelector("#gmail-connect-btn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = "Opening Google…";
+      try {
+        const res = await api.getGmailConnectUrl();
+        if (res.auth_url) {
+          window.location.href = res.auth_url;
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "Connect Gmail Automatically";
+      }
+    });
+
+    // Manual "Sync Gmail Now" button
+    content.querySelector("#gmail-sync-now-btn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Scanning Gmail…";
+      try {
+        const res = await api.syncGmailTickets(false);
+        if (res.portal_state) portalData = res.portal_state;
+        if (res.stats) state.stats = res.stats;
+        if (res.ok === false) {
+          showToast(res.error || "Gmail sync failed", "error");
+        } else if (res.imported > 0) {
+          showToast(
+            `Synced ${res.imported} new ticket${res.imported === 1 ? "" : "s"} from Gmail!`,
+            "success"
+          );
+        } else {
+          showToast("Gmail is up to date — no new BookMyShow/District tickets found.", "default");
+        }
+        render();
+        _onDataChanged();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "Sync Gmail Now";
+      }
+    });
+
+    // Disconnect Gmail OAuth
+    content.querySelector("#gmail-disconnect-btn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Disconnecting…";
+      try {
+        const res = await api.disconnectGmail();
+        if (res.portal_state) portalData = res.portal_state;
+        showToast("Gmail auto-sync disconnected.", "default");
+        render();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "Disconnect";
+      }
+    });
 
     // Connect Both button
     content.querySelector("#connect-both-portals-btn")?.addEventListener("click", async (e) => {

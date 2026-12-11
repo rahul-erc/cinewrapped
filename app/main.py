@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -40,8 +40,19 @@ from .config import (
     REAL_POSTERS_DIR,
     SESSION_IDLE_TIMEOUT_SECONDS,
     SUPPORTED_CURRENCIES,
+    is_gmail_oauth_configured,
 )
-from .database import db_session, init_db
+from .database import db_session, get_storage_backend_name, init_db
+from .gmail_oauth import (
+    build_google_auth_url,
+    disconnect_gmail_for_user,
+    exchange_code_for_tokens,
+    fetch_gmail_profile_email,
+    save_gmail_connection,
+    sync_all_connected_gmail_users,
+    sync_gmail_tickets_for_user,
+    verify_oauth_state,
+)
 from .import_service import export_user_diary_csv, import_csv_records
 from .poster_service import (
     enrich_wiki_film_details,
@@ -58,6 +69,13 @@ from .release_sync import (
     sync_releases_for_years,
 )
 from .seed_data import seed_database
+from .storage import (
+    delete_user_avatar,
+    get_media_storage_mode,
+    is_s3_configured,
+    load_user_avatar,
+    save_user_avatar,
+)
 from .ticket_sync import (
     SAMPLE_BOOKING_RECEIPTS,
     extract_eml_payload,
@@ -81,40 +99,56 @@ try:
 except Exception:
     HAS_PIL = False
 
+_INIT_LOCK = threading.Lock()
+_APP_INITIALIZED = False
+
+
+def _ensure_initialized() -> None:
+    """Run one-time schema + seed + status refresh safely on startup or first serverless cold-start request."""
+    global _APP_INITIALIZED
+    if _APP_INITIALIZED:
+        return
+    with _INIT_LOCK:
+        if _APP_INITIALIZED:
+            return
+        try:
+            REAL_POSTERS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        try:
+            AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        init_db()
+        seed_database()
+        refresh_all_release_statuses()
+        disable_sync = (
+            os.environ.get("CINEWRAPPED_DISABLE_AUTO_SYNC", "")
+            or os.environ.get("CINELEDGER_DISABLE_AUTO_SYNC", "")
+        ).lower()
+        if not IS_VERCEL and disable_sync not in ("1", "true", "yes"):
+            start_auto_release_sync_daemon()
+        _APP_INITIALIZED = True
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    try:
-        REAL_POSTERS_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    try:
-        AVATARS_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    init_db()
-    seed_database()
-    refresh_all_release_statuses()
-    disable_sync = (
-        os.environ.get("CINEWRAPPED_DISABLE_AUTO_SYNC", "")
-        or os.environ.get("CINELEDGER_DISABLE_AUTO_SYNC", "")
-    ).lower()
-    if not IS_VERCEL and disable_sync not in ("1", "true", "yes"):
-        start_auto_release_sync_daemon()
+    _ensure_initialized()
     yield
 
 
 app = FastAPI(
     title="CineWrapped API",
     description="CineWrapped Movie Tracker — Annual 7-Card Cinema Wrapped, Rewatch Counter, Live Auto-Synced Releases (2020–2027+), BookMyShow & District Ticket Sync, Real Official Posters, Responsive UI",
-    version="10.0.0",
+    version="10.1.0",
     lifespan=lifespan,
 )
 
 
 @app.middleware("http")
 async def disable_stale_app_shell_cache(request: Request, call_next):
-    """Ensure HTML/CSS/JS stay fresh, poster CORS works, and sliding 30-min idle sessions refresh cleanly."""
+    """Ensure cold-start DB init runs, HTML/CSS/JS stay fresh, poster CORS works, and 30-min idle sessions refresh."""
+    _ensure_initialized()
     response = await call_next(request)
     p = request.url.path
     if p == "/" or p.startswith("/js/") or p.startswith("/css/"):
@@ -589,18 +623,20 @@ def _build_dynamic_year_window(conn, user_id: int, current_year: int) -> list[in
     year_set = set(range(current_year - 5, current_year + 6))
     for sql in (
         """
-        SELECT DISTINCT CAST(SUBSTR(COALESCE(NULLIF(watched_date, ''), created_at), 1, 4) AS INTEGER) AS yr
+        SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), created_at), 1, 4) AS yr
         FROM movie_visits WHERE user_id = ?
         """,
         """
-        SELECT DISTINCT CAST(SUBSTR(COALESCE(NULLIF(watched_date, ''), updated_at), 1, 4) AS INTEGER) AS yr
+        SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), updated_at), 1, 4) AS yr
         FROM user_movie_logs WHERE user_id = ?
         """,
     ):
         for r in conn.execute(sql, (user_id,)).fetchall():
-            y = r["yr"]
-            if y and 1990 <= int(y) <= current_year + 10:
-                year_set.add(int(y))
+            y = str(r["yr"] or "").strip()
+            if len(y) == 4 and y.isdigit():
+                yi = int(y)
+                if 1990 <= yi <= current_year + 10:
+                    year_set.add(yi)
     return sorted(year_set, reverse=True)
 
 
@@ -903,10 +939,11 @@ def get_meta(user: dict[str, Any] | None = Depends(get_optional_user)):
         if user:
             rows = conn.execute(
                 """
-                SELECT DISTINCT theatre_location
+                SELECT theatre_location
                 FROM user_movie_logs
                 WHERE user_id = ? AND TRIM(theatre_location) != ''
-                ORDER BY updated_at DESC
+                GROUP BY theatre_location
+                ORDER BY MAX(updated_at) DESC
                 LIMIT 25
                 """,
                 (user["id"],),
@@ -922,6 +959,10 @@ def get_meta(user: dict[str, Any] | None = Depends(get_optional_user)):
         "theatres": combined_theatres,
         "actors": top_actors,
         "tmdb_configured": is_tmdb_configured(),
+        "storage_backend": get_storage_backend_name(),
+        "media_storage": get_media_storage_mode(),
+        "s3_configured": is_s3_configured(),
+        "gmail_oauth_configured": is_gmail_oauth_configured(),
         "total_catalog_movies": int(total_movies),
         "indian_movies_count": int(indian_movies),
     }
@@ -978,10 +1019,10 @@ def proxy_suggestion_poster(url: str = Query(min_length=10, max_length=600)):
 
 @app.api_route("/api/avatars/{user_id}.jpg", methods=["GET", "HEAD"])
 def get_user_avatar(user_id: int):
-    avatar_path = AVATARS_DIR / f"user_{user_id}.jpg"
-    if not avatar_path.is_file():
+    with db_session() as conn:
+        raw = load_user_avatar(conn, user_id)
+    if not raw:
         raise HTTPException(status_code=404, detail="No avatar uploaded")
-    raw = avatar_path.read_bytes()
     return Response(
         content=raw,
         media_type="image/jpeg",
@@ -1080,10 +1121,11 @@ def get_proxy_poster_data(url: str = Query(min_length=10, max_length=600)):
 
 @app.get("/api/avatars-data/{user_id}")
 def get_avatar_data(user_id: int):
-    avatar_path = AVATARS_DIR / f"user_{user_id}.jpg"
-    if not avatar_path.is_file():
+    with db_session() as conn:
+        raw = load_user_avatar(conn, user_id)
+    if not raw:
         raise HTTPException(status_code=404, detail="No avatar uploaded")
-    return {"data_uri": _encode_data_uri(avatar_path.read_bytes(), max_width=256)}
+    return {"data_uri": _encode_data_uri(raw, max_width=256)}
 
 
 # ---------------------------------------------------------------------------
@@ -1094,10 +1136,14 @@ def get_avatar_data(user_id: int):
 @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, response: Response):
     with db_session() as conn:
-        existing_email = conn.execute("SELECT id FROM users WHERE email = ?", (payload.email,)).fetchone()
+        existing_email = conn.execute(
+            "SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (payload.email,)
+        ).fetchone()
         if existing_email:
             raise HTTPException(status_code=409, detail="An account with this email already exists.")
-        existing_user = conn.execute("SELECT id FROM users WHERE username = ?", (payload.username,)).fetchone()
+        existing_user = conn.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (payload.username,)
+        ).fetchone()
         if existing_user:
             raise HTTPException(status_code=409, detail="This username is already taken.")
 
@@ -1140,7 +1186,7 @@ def login(payload: LoginRequest, response: Response):
             """
             SELECT id, name, username, email, password_hash, preferred_currency, avatar_url, created_at
             FROM users
-            WHERE email = ? OR username = ?
+            WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)
             """,
             (ident, ident),
         ).fetchone()
@@ -1248,41 +1294,33 @@ async def upload_avatar(file: UploadFile = File(...), user: dict[str, Any] = Dep
     raw = await file.read()
     if not raw or len(raw) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Please upload an image under 5 MB.")
-    AVATARS_DIR.mkdir(parents=True, exist_ok=True)
-    target = AVATARS_DIR / f"user_{user['id']}.jpg"
 
     if HAS_PIL:
         try:
             im = Image.open(io.BytesIO(raw)).convert("RGB")
             im = ImageOps.fit(im, (256, 256), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=88, optimize=True)
-            target.write_bytes(buf.getvalue())
+            im.save(buf, format="JPEG", quality=86, optimize=True)
+            avatar_bytes = buf.getvalue()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid image file.") from exc
     else:
-        target.write_bytes(raw)
+        avatar_bytes = raw
 
     avatar_url = f"/api/avatars/{user['id']}.jpg?t={int(time.time())}"
     with db_session() as conn:
-        conn.execute("UPDATE users SET avatar_url = ? WHERE id = ?", (avatar_url, user["id"]))
+        storage_used = save_user_avatar(conn, int(user["id"]), avatar_bytes, avatar_url)
         updated = conn.execute(
             "SELECT id, name, username, email, preferred_currency, avatar_url, created_at FROM users WHERE id = ?",
             (user["id"],),
         ).fetchone()
-    return {"user": dict(updated)}
+    return {"user": dict(updated), "media_storage": storage_used}
 
 
 @app.delete("/api/auth/avatar")
 def delete_avatar(user: dict[str, Any] = Depends(require_user)):
-    target = AVATARS_DIR / f"user_{user['id']}.jpg"
-    if target.is_file():
-        try:
-            target.unlink()
-        except OSError:
-            pass
     with db_session() as conn:
-        conn.execute("UPDATE users SET avatar_url = '' WHERE id = ?", (user["id"],))
+        delete_user_avatar(conn, int(user["id"]))
         updated = conn.execute(
             "SELECT id, name, username, email, preferred_currency, avatar_url, created_at FROM users WHERE id = ?",
             (user["id"],),
@@ -2572,9 +2610,19 @@ class TicketWebhookPayload(BaseModel):
     sender: str = Field(default="", max_length=200)
 
 
+def _public_base_url(request: Request) -> str:
+    """Resolve exact public HTTPS origin behind Vercel / reverse proxies for OAuth callbacks & webhooks."""
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if fwd_host:
+        scheme = fwd_proto or ("https" if IS_VERCEL else request.url.scheme)
+        return f"{scheme}://{fwd_host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
 @app.get("/api/integrations/portals")
 def get_ticket_portals(request: Request, user: dict[str, Any] = Depends(require_user)):
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     return get_user_portal_state(user["id"], base_url=base_url)
 
 
@@ -2597,7 +2645,7 @@ def update_ticket_portal(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     state_data = get_user_portal_state(user["id"], base_url=base_url)
     with db_session() as conn:
         stats = _compute_user_stats(conn, user["id"], user["preferred_currency"])
@@ -2614,8 +2662,96 @@ def rotate_ticket_portal_token(
         rotate_portal_sync_token(user["id"], portal)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     return get_user_portal_state(user["id"], base_url=base_url)
+
+
+@app.get("/api/integrations/gmail/connect")
+def start_gmail_oauth(request: Request, user: dict[str, Any] = Depends(require_user)):
+    """Start 1-click built-in Google Gmail OAuth 2.0 flow so users never need manual Apps Script."""
+    if not is_gmail_oauth_configured():
+        raise HTTPException(
+            status_code=400,
+            detail="1-Click Gmail Auto-Sync is not configured yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Vercel Environment Variables.",
+        )
+    base_url = _public_base_url(request)
+    auth_url = build_google_auth_url(int(user["id"]), base_url)
+    return {"auth_url": auth_url}
+
+
+@app.get("/api/integrations/gmail/callback", include_in_schema=False)
+def finish_gmail_oauth(
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+):
+    """Handle Google OAuth redirect, store encrypted refresh token, and run initial ticket scan."""
+    from urllib.parse import quote
+
+    if error:
+        return RedirectResponse(url=f"/?gmail_sync=error&msg={quote(error)}#movies", status_code=302)
+    state_data = verify_oauth_state(state)
+    if not state_data or not code:
+        return RedirectResponse(
+            url=f"/?gmail_sync=error&msg={quote('Invalid or expired Gmail authorization link. Please try again.')}#movies",
+            status_code=302,
+        )
+    user_id = int(state_data["uid"])
+    redirect_uri = str(state_data.get("r") or f"{_public_base_url(request)}/api/integrations/gmail/callback")
+    try:
+        tok = exchange_code_for_tokens(code, redirect_uri)
+        access_token = str(tok.get("access_token") or "").strip()
+        refresh_token = str(tok.get("refresh_token") or "").strip()
+        expires_in = int(tok.get("expires_in") or 3600)
+        scope = str(tok.get("scope") or "")
+        if not access_token:
+            raise RuntimeError("Google did not return an access token.")
+        gmail_email = fetch_gmail_profile_email(access_token)
+        save_gmail_connection(
+            user_id,
+            gmail_email=gmail_email,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_in=expires_in,
+            scope=scope,
+        )
+        sync_res = sync_gmail_tickets_for_user(user_id, max_results=20, auto_only=False)
+        imported = int(sync_res.get("imported") or 0)
+        return RedirectResponse(
+            url=f"/?gmail_sync=connected&imported={imported}&email={quote(gmail_email)}#movies",
+            status_code=302,
+        )
+    except Exception as exc:
+        return RedirectResponse(
+            url=f"/?gmail_sync=error&msg={quote(str(exc)[:180])}#movies",
+            status_code=302,
+        )
+
+
+@app.post("/api/integrations/gmail/sync")
+def sync_gmail_tickets(
+    request: Request,
+    auto: bool = False,
+    user: dict[str, Any] = Depends(require_user),
+):
+    """Sync BookMyShow & District ticket confirmations directly from the user's connected Gmail."""
+    res = sync_gmail_tickets_for_user(int(user["id"]), max_results=20, auto_only=auto)
+    if res.get("skipped"):
+        return res
+    base_url = _public_base_url(request)
+    portal_state = get_user_portal_state(int(user["id"]), base_url=base_url)
+    with db_session() as conn:
+        stats = _compute_user_stats(conn, int(user["id"]), user["preferred_currency"])
+    return {**res, "stats": stats, "portal_state": portal_state}
+
+
+@app.delete("/api/integrations/gmail/disconnect")
+def disconnect_gmail(request: Request, user: dict[str, Any] = Depends(require_user)):
+    """Revoke and disconnect automatic Gmail ticket sync for the current user."""
+    disconnect_gmail_for_user(int(user["id"]))
+    base_url = _public_base_url(request)
+    return {"ok": True, "portal_state": get_user_portal_state(int(user["id"]), base_url=base_url)}
 
 
 @app.get("/api/integrations/tickets/samples")
@@ -2643,7 +2779,7 @@ def parse_and_import_ticket(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with db_session() as conn:
         stats = _compute_user_stats(conn, user["id"], user["preferred_currency"])
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     portal_state = get_user_portal_state(user["id"], base_url=base_url)
     return {**result, "stats": stats, "portal_state": portal_state}
 
@@ -2673,7 +2809,7 @@ async def import_ticket_eml(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with db_session() as conn:
         stats = _compute_user_stats(conn, user["id"], user["preferred_currency"])
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     portal_state = get_user_portal_state(user["id"], base_url=base_url)
     return {**result, "stats": stats, "portal_state": portal_state}
 
@@ -2711,7 +2847,7 @@ def inbound_ticket_webhook(sync_token: str, payload: TicketWebhookPayload):
 
 @app.get("/api/cron/sync-releases", include_in_schema=False)
 def cron_sync_releases(request: Request):
-    """Scheduled release-sync endpoint invoked by Vercel Cron Jobs (or external cron)."""
+    """Daily cron invoked by Vercel Cron Jobs: syncs upcoming film releases AND connected Gmail tickets."""
     expected = os.environ.get("CRON_SECRET", "").strip()
     if expected:
         auth_header = request.headers.get("authorization", "")
@@ -2719,7 +2855,8 @@ def cron_sync_releases(request: Request):
             raise HTTPException(status_code=401, detail="Unauthorized cron request.")
     now_yr = date.today().year
     res = sync_releases_for_years([now_yr, now_yr + 1], max_per_list=60)
-    return {"ok": True, "sync": res}
+    gmail_res = sync_all_connected_gmail_users()
+    return {"ok": True, "sync": res, "gmail_sync": gmail_res}
 
 
 # ---------------------------------------------------------------------------

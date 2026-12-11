@@ -137,10 +137,13 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
             if acc == "gold":
                 page.screenshot(path=str(SCREENSHOT_DIR / "v5_04_home_gold_accent.png"))
 
-        # 4. Demo Sign-In + Main Page Year-Wise Wrap Dashboard + Review Form Add-to-Lists + Portals + Profile
+        # 4. Sign-In with credentials (Demo quick-test button removed!) + Year-Wise Wrap Dashboard + Portals + Profile
         page.click("#header-login-btn")
-        page.wait_for_selector("#demo-login-btn")
-        page.click("#demo-login-btn")
+        page.wait_for_selector("#login-form")
+        self.assertEqual(page.locator("#demo-login-btn").count(), 0, "Demo quick-login button must be removed from login modal")
+        page.fill("#login-identifier", "cinephile")
+        page.fill("#login-password", "cinema123")
+        page.click("#login-form button[type='submit']")
         page.wait_for_selector("#wrapped-dashboard .ledger-strip")
 
         # Main Dashboard year-wise dropdown: covers dynamic past 5 + current + next 5 years + All Time
@@ -254,10 +257,13 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
         page.goto(f"{BASE_URL}/?preview_token=keepme123", wait_until="networkidle")
         page.wait_for_selector("#header-login-btn")
 
-        # 1. Sign in with demo account & navigate to Diary
+        # 1. Sign in with credentials & navigate to Diary
         page.click("#header-login-btn")
-        page.wait_for_selector("#demo-login-btn")
-        page.click("#demo-login-btn")
+        page.wait_for_selector("#login-form")
+        self.assertEqual(page.locator("#demo-login-btn").count(), 0)
+        page.fill("#login-identifier", "cinephile")
+        page.fill("#login-password", "cinema123")
+        page.click("#login-form button[type='submit']")
         page.wait_for_selector("#wrapped-dashboard")
         page.click("#nav-diary")
         page.wait_for_selector("#diary-year-select")
@@ -283,8 +289,10 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
 
         # Clicking "Click here to relogin" opens Sign In modal -> re-authenticate
         page.click("#banner-relogin-btn")
-        page.wait_for_selector("#demo-login-btn")
-        page.click("#demo-login-btn")
+        page.wait_for_selector("#login-form")
+        page.fill("#login-identifier", "cinephile")
+        page.fill("#login-password", "cinema123")
+        page.click("#login-form button[type='submit']")
         page.wait_for_selector("#wrapped-dashboard")
         self.assertEqual(page.locator("#logout-info-banner").count(), 0)
 
@@ -326,8 +334,10 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
 
         page.goto(BASE_URL, wait_until="networkidle")
         page.click("#header-login-btn")
-        page.wait_for_selector("#demo-login-btn")
-        page.click("#demo-login-btn")
+        page.wait_for_selector("#login-form")
+        page.fill("#login-identifier", "cinephile")
+        page.fill("#login-password", "cinema123")
+        page.click("#login-form button[type='submit']")
         page.wait_for_selector("#wrapped-dashboard")
 
         # 1. Log a rewatch on first carousel film, verify counter increments, then delete the test visit

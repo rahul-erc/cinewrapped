@@ -956,7 +956,7 @@ export async function renderWrappedView(mainEl, { onNavigate } = {}) {
           <h1 style="margin-top:14px;">Your ${curYr} Cinema Wrapped</h1>
           <p>Sign in to unlock your personalized 7-card 35mm Cinema Wrapped archive — counting movies watched, theatre visits, ticket spend, rewatches, top-rated &amp; most-watched films, first &amp; last movie of the year, and downloadable HD cards.</p>
           <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:16px;">
-            <button type="button" class="btn btn-primary" id="cw-gate-login">Sign In / Try Demo</button>
+            <button type="button" class="btn btn-primary" id="cw-gate-login">Sign In</button>
             <button type="button" class="btn btn-secondary" id="cw-gate-register">Create Free Account</button>
           </div>
         </div>

@@ -2600,6 +2600,27 @@ img {
    BookMyShow & District Ticket Sync Portals Modal + Profile Badge
    ========================================================================== */
 
+.gmail-auto-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(229, 9, 20, 0.08), rgba(255, 255, 255, 0.02));
+  border: 1px solid rgba(229, 9, 20, 0.32);
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.gmail-auto-card.is-connected {
+  background: linear-gradient(135deg, rgba(245, 197, 24, 0.08), rgba(255, 255, 255, 0.02));
+  border-color: rgba(245, 197, 24, 0.42);
+}
+
+.gmail-auto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .menu-portal-pill {
   font-family: var(--font-mono);
   font-size: 0.66rem;

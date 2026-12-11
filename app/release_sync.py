@@ -481,16 +481,25 @@ def _ensure_sync_state_table(conn) -> None:
 
 
 def refresh_all_release_statuses(today: date | None = None) -> int:
-    """Recompute release_status across every movie in SQLite against today's real date."""
+    """Recompute release_status across every movie against today's real date (batched for fast cloud cold starts)."""
     ref = today or date.today()
-    changed = 0
+    buckets: dict[str, list[int]] = {}
     with db_session() as conn:
         rows = conn.execute("SELECT id, release_date, release_status FROM movies").fetchall()
         for r in rows:
             expected = compute_release_status(r["release_date"], ref)
             if expected != r["release_status"]:
-                conn.execute("UPDATE movies SET release_status = ? WHERE id = ?", (expected, r["id"]))
-                changed += 1
+                buckets.setdefault(expected, []).append(int(r["id"]))
+        changed = 0
+        for status_val, ids in buckets.items():
+            for i in range(0, len(ids), 250):
+                chunk = ids[i : i + 250]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE movies SET release_status = ? WHERE id IN ({placeholders})",
+                    [status_val, *chunk],
+                )
+                changed += len(chunk)
     return changed
 
 

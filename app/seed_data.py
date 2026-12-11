@@ -1010,6 +1010,14 @@ def _all_seed_movies() -> list[dict[str, Any]]:
 def seed_database() -> None:
     """Idempotently populate/upgrade the 340+ movie catalog (including 2025-2026 releases & upcoming)."""
     with db_session() as conn:
+        # On cloud PostgreSQL (already bootstrapped from the bundled 2,976-movie SQLite DB), skip
+        # running hundreds of per-row upsert round-trips on every serverless cold start.
+        if getattr(conn, "is_postgres", False):
+            m_cnt = int(conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0])
+            u_cnt = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            if m_cnt >= 200 and u_cnt >= 1:
+                return
+
         for item in _all_seed_movies():
             slug = item.get("wiki_slug") or WIKI_SLUG_OVERRIDES.get(item["title"], "")
             existing = None
