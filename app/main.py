@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -78,6 +78,7 @@ from .storage import (
 )
 from .ticket_sync import (
     SAMPLE_BOOKING_RECEIPTS,
+    delete_ticket_sync_event,
     extract_eml_payload,
     get_user_portal_state,
     ingest_ticket_booking,
@@ -139,23 +140,25 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="CineWrapped API",
-    description="CineWrapped Movie Tracker — Annual 7-Card Cinema Wrapped, Rewatch Counter, Live Auto-Synced Releases (2020–2027+), BookMyShow & District Ticket Sync, Real Official Posters, Responsive UI",
-    version="10.1.0",
+    description="CineWrapped Movie Tracker — Annual 7-Card Cinema Wrapped, Rewatch Counter, Live Auto-Synced Releases (2020–2027+), BookMyShow, District & Cinépolis Ticket Sync, Real Official Posters, Responsive UI",
+    version="10.5.0",
     lifespan=lifespan,
 )
 
 
 @app.middleware("http")
 async def disable_stale_app_shell_cache(request: Request, call_next):
-    """Ensure cold-start DB init runs, HTML/CSS/JS stay fresh, poster CORS works, and 30-min idle sessions refresh."""
+    """Ensure cold-start DB init runs, smart CDN/browser caching applies, poster CORS works, and 30-min idle sessions refresh."""
     _ensure_initialized()
     response = await call_next(request)
     p = request.url.path
     if p == "/" or p.startswith("/js/") or p.startswith("/css/"):
-        response.headers["Cache-Control"] = "no-store, must-revalidate"
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     elif p.startswith("/posters/") or p.startswith("/api/posters/") or p.startswith("/api/poster-proxy") or p.startswith("/api/avatars/"):
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+        if p.startswith("/posters/") and "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "public, max-age=604800"
 
     # Server-side 30-minute sliding inactivity cookie lifecycle
     if p != "/api/auth/logout":
@@ -618,18 +621,17 @@ def _hydrate_movies_for_user(
     return movies
 
 
+def _extract_year_str(primary_date: str | None, fallback_ts: str | None) -> str:
+    raw = (primary_date or "").strip() or (fallback_ts or "").strip()
+    return raw[:4] if len(raw) >= 4 else ""
+
+
 def _build_dynamic_year_window(conn, user_id: int, current_year: int) -> list[int]:
     """Always expose past 5 years + current year + next 5 years, plus any older logged years."""
     year_set = set(range(current_year - 5, current_year + 6))
     for sql in (
-        """
-        SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), created_at), 1, 4) AS yr
-        FROM movie_visits WHERE user_id = ?
-        """,
-        """
-        SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), updated_at), 1, 4) AS yr
-        FROM user_movie_logs WHERE user_id = ?
-        """,
+        "SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), created_at), 1, 4) AS yr FROM movie_visits WHERE user_id = ?",
+        "SELECT DISTINCT SUBSTR(COALESCE(NULLIF(watched_date, ''), updated_at), 1, 4) AS yr FROM user_movie_logs WHERE user_id = ?",
     ):
         for r in conn.execute(sql, (user_id,)).fetchall():
             y = str(r["yr"] or "").strip()
@@ -647,135 +649,111 @@ def _compute_user_stats(
     year: int | None = None,
 ) -> dict[str, Any]:
     current_year = date.today().year
-    available_years = _build_dynamic_year_window(conn, user_id, current_year)
+    year_str = str(year) if year is not None else None
 
-    v_year_expr = "SUBSTR(COALESCE(NULLIF(watched_date, ''), created_at), 1, 4)"
-    l_year_expr = "SUBSTR(COALESCE(NULLIF(watched_date, ''), updated_at), 1, 4)"
-
-    v_clause = f" AND {v_year_expr} = ?" if year is not None else ""
-    l_clause = f" AND {l_year_expr} = ?" if year is not None else ""
-    params: tuple[Any, ...] = (user_id, str(year)) if year is not None else (user_id,)
-
-    # Screening/visit-accurate counts (handles cross-year rewatches faithfully)
-    v_summary = conn.execute(
-        f"""
-        SELECT COUNT(*) AS visits_count,
-               COUNT(DISTINCT movie_id) AS unique_movies,
-               SUM(CASE WHEN is_rewatch = 1 THEN 1 ELSE 0 END) AS rewatch_sum,
-               SUM(COALESCE(ticket_count, 1)) AS tickets_count
+    # Fetch user's indexed visits, logs, counts, and connected portals in just 4 tiny indexed queries
+    # (cuts 12 correlated SQL round-trips down to 4 for cloud PostgreSQL latency).
+    all_visits = conn.execute(
+        """
+        SELECT movie_id, watched_date, created_at, money_spent, currency,
+               ticket_count, theatre_location, is_rewatch
         FROM movie_visits
-        WHERE user_id = ?{v_clause}
+        WHERE user_id = ?
         """,
-        params,
+        (user_id,),
+    ).fetchall()
+    all_logs = conn.execute(
+        """
+        SELECT movie_id, watched, liked, rating, money_spent, currency, watched_date, updated_at
+        FROM user_movie_logs
+        WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchall()
+    counts_row = conn.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM watchlist WHERE user_id = ?) AS watchlist_count,
+            (SELECT COUNT(*) FROM lists WHERE user_id = ?) AS lists_count
+        """,
+        (user_id, user_id),
     ).fetchone()
-    visits_count = int(v_summary["visits_count"] or 0)
-    unique_visit_movies = int(v_summary["unique_movies"] or 0)
-    rewatch_count = max(int(v_summary["rewatch_sum"] or 0), max(0, visits_count - unique_visit_movies))
-    tickets_count = int(v_summary["tickets_count"] or 0)
-
-    # Fallback count of any orphaned watched logs with no rows in movie_visits
-    orphan_watched = conn.execute(
-        f"""
-        SELECT COUNT(*) FROM user_movie_logs l
-        WHERE l.user_id = ? AND l.watched = 1{l_clause.replace('watched_date', 'l.watched_date').replace('updated_at', 'l.updated_at')}
-          AND NOT EXISTS (SELECT 1 FROM movie_visits v WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id)
-        """,
-        params,
-    ).fetchone()[0]
-    watched_count = unique_visit_movies + int(orphan_watched or 0)
-    visits_count += int(orphan_watched or 0)
-    tickets_count += int(orphan_watched or 0)
-
-    if year is not None:
-        liked_count = conn.execute(
-            f"""
-            SELECT COUNT(DISTINCT l.movie_id)
-            FROM user_movie_logs l
-            WHERE l.user_id = ? AND l.liked = 1
-              AND (
-                EXISTS (
-                  SELECT 1 FROM movie_visits v
-                  WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id
-                    AND SUBSTR(COALESCE(NULLIF(v.watched_date, ''), v.created_at), 1, 4) = ?
-                )
-                OR (
-                  NOT EXISTS (SELECT 1 FROM movie_visits v WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id)
-                  AND SUBSTR(COALESCE(NULLIF(l.watched_date, ''), l.updated_at), 1, 4) = ?
-                )
-              )
-            """,
-            (user_id, str(year), str(year)),
-        ).fetchone()[0]
-        avg_row = conn.execute(
-            f"""
-            SELECT AVG(l.rating) AS avg_rating, COUNT(l.rating) AS rated_count
-            FROM user_movie_logs l
-            WHERE l.user_id = ? AND l.rating IS NOT NULL
-              AND (
-                EXISTS (
-                  SELECT 1 FROM movie_visits v
-                  WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id
-                    AND SUBSTR(COALESCE(NULLIF(v.watched_date, ''), v.created_at), 1, 4) = ?
-                )
-                OR (
-                  NOT EXISTS (SELECT 1 FROM movie_visits v WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id)
-                  AND SUBSTR(COALESCE(NULLIF(l.watched_date, ''), l.updated_at), 1, 4) = ?
-                )
-              )
-            """,
-            (user_id, str(year), str(year)),
-        ).fetchone()
-    else:
-        liked_count = conn.execute(
-            "SELECT COUNT(*) FROM user_movie_logs WHERE user_id = ? AND liked = 1",
-            (user_id,),
-        ).fetchone()[0]
-        avg_row = conn.execute(
-            "SELECT AVG(rating) AS avg_rating, COUNT(rating) AS rated_count FROM user_movie_logs WHERE user_id = ? AND rating IS NOT NULL",
-            (user_id,),
-        ).fetchone()
-
-    watchlist_count = conn.execute(
-        "SELECT COUNT(*) FROM watchlist WHERE user_id = ?",
+    connected_rows = conn.execute(
+        "SELECT portal FROM ticket_portal_connections WHERE user_id = ? AND connected = 1 ORDER BY portal ASC",
         (user_id,),
-    ).fetchone()[0]
-    lists_count = conn.execute(
-        "SELECT COUNT(*) FROM lists WHERE user_id = ?",
-        (user_id,),
-    ).fetchone()[0]
-    avg_rating = round(float(avg_row["avg_rating"]), 2) if avg_row["avg_rating"] is not None else None
+    ).fetchall()
 
+    year_set = set(range(current_year - 5, current_year + 6))
+    movies_with_any_visit: set[int] = set()
+    filtered_visits: list[Any] = []
+
+    for v in all_visits:
+        mid = int(v["movie_id"])
+        movies_with_any_visit.add(mid)
+        vy = _extract_year_str(v["watched_date"], v["created_at"])
+        if len(vy) == 4 and vy.isdigit():
+            yi = int(vy)
+            if 1990 <= yi <= current_year + 10:
+                year_set.add(yi)
+        if year_str is None or vy == year_str:
+            filtered_visits.append(v)
+
+    for l in all_logs:
+        ly = _extract_year_str(l["watched_date"], l["updated_at"])
+        if len(ly) == 4 and ly.isdigit():
+            yi = int(ly)
+            if 1990 <= yi <= current_year + 10:
+                year_set.add(yi)
+
+    available_years = sorted(year_set, reverse=True)
+
+    visits_count = len(filtered_visits)
+    unique_visit_movies = {int(v["movie_id"]) for v in filtered_visits}
+    rewatch_sum = sum(1 for v in filtered_visits if int(v["is_rewatch"] or 0) == 1)
+    rewatch_count = max(rewatch_sum, max(0, visits_count - len(unique_visit_movies)))
+    tickets_count = sum(int(v["ticket_count"] or 1) for v in filtered_visits)
+
+    orphan_watched = 0
+    liked_count = 0
+    rating_sum = 0.0
+    rated_count = 0
     spend_by_currency: dict[str, dict[str, Any]] = {}
-    spend_rows = conn.execute(
-        f"""
-        SELECT currency, SUM(money_spent) AS total, COUNT(*) AS entries
-        FROM movie_visits
-        WHERE user_id = ? AND money_spent IS NOT NULL AND money_spent > 0{v_clause}
-        GROUP BY currency
-        """,
-        params,
-    ).fetchall()
-    for r in spend_rows:
-        c = (r["currency"] or preferred_currency).upper()
-        spend_by_currency[c] = {"total": round(float(r["total"]), 2), "entries": int(r["entries"])}
 
-    # Include any orphaned log spend (if inserted directly into user_movie_logs)
-    orphan_spend = conn.execute(
-        f"""
-        SELECT l.currency, SUM(l.money_spent) AS total, COUNT(*) AS entries
-        FROM user_movie_logs l
-        WHERE l.user_id = ? AND l.money_spent IS NOT NULL AND l.money_spent > 0
-          {l_clause.replace('watched_date', 'l.watched_date').replace('updated_at', 'l.updated_at')}
-          AND NOT EXISTS (SELECT 1 FROM movie_visits v WHERE v.user_id = l.user_id AND v.movie_id = l.movie_id)
-        GROUP BY l.currency
-        """,
-        params,
-    ).fetchall()
-    for r in orphan_spend:
-        c = (r["currency"] or preferred_currency).upper()
-        cur_b = spend_by_currency.setdefault(c, {"total": 0.0, "entries": 0})
-        cur_b["total"] = round(cur_b["total"] + float(r["total"]), 2)
-        cur_b["entries"] += int(r["entries"])
+    for v in filtered_visits:
+        ms = v["money_spent"]
+        if ms is not None and float(ms) > 0:
+            c = (v["currency"] or preferred_currency).upper()
+            cur_b = spend_by_currency.setdefault(c, {"total": 0.0, "entries": 0})
+            cur_b["total"] = round(cur_b["total"] + float(ms), 2)
+            cur_b["entries"] += 1
+
+    for l in all_logs:
+        mid = int(l["movie_id"])
+        is_orphan = mid not in movies_with_any_visit
+        ly = _extract_year_str(l["watched_date"], l["updated_at"])
+        in_scope = (year_str is None) or (mid in unique_visit_movies) or (is_orphan and ly == year_str)
+
+        if is_orphan and (year_str is None or ly == year_str):
+            if int(l["watched"] or 0) == 1:
+                orphan_watched += 1
+            ms = l["money_spent"]
+            if ms is not None and float(ms) > 0:
+                c = (l["currency"] or preferred_currency).upper()
+                cur_b = spend_by_currency.setdefault(c, {"total": 0.0, "entries": 0})
+                cur_b["total"] = round(cur_b["total"] + float(ms), 2)
+                cur_b["entries"] += 1
+
+        if in_scope:
+            if int(l["liked"] or 0) == 1:
+                liked_count += 1
+            if l["rating"] is not None:
+                rating_sum += float(l["rating"])
+                rated_count += 1
+
+    watched_count = len(unique_visit_movies) + orphan_watched
+    visits_count += orphan_watched
+    tickets_count += orphan_watched
+    avg_rating = round(rating_sum / rated_count, 2) if rated_count > 0 else None
 
     primary_spend = spend_by_currency.get(preferred_currency, {}).get("total", 0.0)
     if primary_spend == 0.0 and spend_by_currency:
@@ -785,23 +763,18 @@ def _compute_user_stats(
     else:
         display_currency = preferred_currency
 
-    top_theatre_row = conn.execute(
-        f"""
-        SELECT theatre_location, COUNT(*) AS visits
-        FROM movie_visits
-        WHERE user_id = ? AND TRIM(theatre_location) != ''{v_clause}
-        GROUP BY theatre_location
-        ORDER BY visits DESC, SUM(COALESCE(money_spent, 0)) DESC
-        LIMIT 1
-        """,
-        params,
-    ).fetchone()
-
-    connected_rows = conn.execute(
-        "SELECT portal FROM ticket_portal_connections WHERE user_id = ? AND connected = 1 ORDER BY portal ASC",
-        (user_id,),
-    ).fetchall()
-    connected_portals = [r["portal"] for r in connected_rows]
+    theatre_agg: dict[str, list[float]] = {}
+    for v in filtered_visits:
+        tl = (v["theatre_location"] or "").strip()
+        if tl:
+            bucket = theatre_agg.setdefault(tl, [0.0, 0.0])
+            bucket[0] += 1.0
+            bucket[1] += float(v["money_spent"] or 0.0)
+    top_theatre = ""
+    top_theatre_visits = 0
+    if theatre_agg:
+        top_theatre, (t_vis, _t_sp) = max(theatre_agg.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+        top_theatre_visits = int(t_vis)
 
     return {
         "selected_year": year,
@@ -812,16 +785,16 @@ def _compute_user_stats(
         "rewatch_count": int(rewatch_count),
         "tickets_count": int(tickets_count),
         "liked_count": int(liked_count),
-        "watchlist_count": int(watchlist_count),
-        "lists_count": int(lists_count),
-        "rated_count": int(avg_row["rated_count"] or 0),
+        "watchlist_count": int(counts_row["watchlist_count"] or 0),
+        "lists_count": int(counts_row["lists_count"] or 0),
+        "rated_count": int(rated_count),
         "avg_rating": avg_rating,
         "total_spent": primary_spend,
         "display_currency": display_currency,
         "spend_by_currency": spend_by_currency,
-        "top_theatre": top_theatre_row["theatre_location"] if top_theatre_row else "",
-        "top_theatre_visits": int(top_theatre_row["visits"]) if top_theatre_row else 0,
-        "connected_portals": connected_portals,
+        "top_theatre": top_theatre,
+        "top_theatre_visits": top_theatre_visits,
+        "connected_portals": [r["portal"] for r in connected_rows],
         "wrapped_status": compute_wrapped_availability(current_year),
     }
 
@@ -921,34 +894,86 @@ def _persist_external_item(conn, item: dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/meta")
-def get_meta(user: dict[str, Any] | None = Depends(get_optional_user)):
-    with db_session() as conn:
-        total_movies = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
-        indian_movies = conn.execute("SELECT COUNT(*) FROM movies WHERE country = 'IN'").fetchone()[0]
-        cast_rows = conn.execute("SELECT cast_members FROM movies WHERE TRIM(COALESCE(cast_members, '')) != ''").fetchall()
-        actor_counts: dict[str, int] = {}
-        for cr in cast_rows:
-            for raw_name in (cr["cast_members"] or "").split(","):
-                name = raw_name.strip()
-                if len(name) >= 2:
-                    actor_counts[name] = actor_counts.get(name, 0) + 1
-        top_actors = [name for name, _ in sorted(actor_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:180]]
+_META_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_HOME_FEED_CACHE: dict[str, Any] = {"ts": 0.0, "today": "", "new_rows": None, "upcoming_rows": None}
+_META_CACHE_TTL = 300.0
+_HOME_CACHE_TTL = 120.0
 
-        user_theatres: list[str] = []
-        if user:
-            rows = conn.execute(
-                """
-                SELECT theatre_location
-                FROM user_movie_logs
-                WHERE user_id = ? AND TRIM(theatre_location) != ''
-                GROUP BY theatre_location
-                ORDER BY MAX(updated_at) DESC
-                LIMIT 25
-                """,
-                (user["id"],),
-            ).fetchall()
-            user_theatres = [r["theatre_location"] for r in rows]
+
+def _invalidate_catalog_caches() -> None:
+    _META_CATALOG_CACHE["ts"] = 0.0
+    _META_CATALOG_CACHE["data"] = None
+    _HOME_FEED_CACHE["ts"] = 0.0
+    _HOME_FEED_CACHE["new_rows"] = None
+    _HOME_FEED_CACHE["upcoming_rows"] = None
+
+
+def _get_cached_catalog_meta(conn: Any) -> dict[str, Any]:
+    now_mono = time.monotonic()
+    cached = _META_CATALOG_CACHE.get("data")
+    if cached is not None and (now_mono - float(_META_CATALOG_CACHE.get("ts") or 0.0)) < _META_CACHE_TTL:
+        return cached
+
+    counts = conn.execute(
+        """
+        SELECT COUNT(*) AS total_movies,
+               SUM(CASE WHEN country = 'IN' THEN 1 ELSE 0 END) AS indian_movies
+        FROM movies
+        """
+    ).fetchone()
+    cast_rows = conn.execute("SELECT cast_members FROM movies WHERE TRIM(COALESCE(cast_members, '')) != ''").fetchall()
+    actor_counts: dict[str, int] = {}
+    for cr in cast_rows:
+        for raw_name in (cr["cast_members"] or "").split(","):
+            name = raw_name.strip()
+            if len(name) >= 2:
+                actor_counts[name] = actor_counts.get(name, 0) + 1
+    top_actors = [name for name, _ in sorted(actor_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:180]]
+    data = {
+        "total_movies": int(counts["total_movies"] or 0),
+        "indian_movies": int(counts["indian_movies"] or 0),
+        "actors": top_actors,
+    }
+    _META_CATALOG_CACHE["data"] = data
+    _META_CATALOG_CACHE["ts"] = now_mono
+    return data
+
+
+@app.get("/api/meta")
+def get_meta(response: Response, user: dict[str, Any] | None = Depends(get_optional_user)):
+    now_mono = time.monotonic()
+    cached = _META_CATALOG_CACHE.get("data")
+    cache_fresh = cached is not None and (now_mono - float(_META_CATALOG_CACHE.get("ts") or 0.0)) < _META_CACHE_TTL
+
+    user_theatres: list[str] = []
+    if cache_fresh and not user:
+        cat = cached
+    else:
+        with db_session() as conn:
+            cat = _get_cached_catalog_meta(conn)
+            if user:
+                rows = conn.execute(
+                    """
+                    SELECT theatre_location
+                    FROM (
+                        SELECT theatre_location, updated_at AS ts
+                        FROM user_movie_logs
+                        WHERE user_id = ? AND TRIM(theatre_location) != ''
+                        UNION ALL
+                        SELECT theatre_location, created_at AS ts
+                        FROM movie_visits
+                        WHERE user_id = ? AND TRIM(theatre_location) != ''
+                    ) t
+                    GROUP BY theatre_location
+                    ORDER BY MAX(ts) DESC
+                    LIMIT 40
+                    """,
+                    (user["id"], user["id"]),
+                ).fetchall()
+                user_theatres = [r["theatre_location"] for r in rows]
+
+    if response is not None and not user:
+        response.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=300"
 
     combined_theatres = list(dict.fromkeys([*user_theatres, *POPULAR_THEATRES]))
     return {
@@ -957,14 +982,14 @@ def get_meta(user: dict[str, Any] | None = Depends(get_optional_user)):
         "industries": INDUSTRY_CATALOG,
         "currencies": list(SUPPORTED_CURRENCIES.values()),
         "theatres": combined_theatres,
-        "actors": top_actors,
+        "actors": cat["actors"],
         "tmdb_configured": is_tmdb_configured(),
         "storage_backend": get_storage_backend_name(),
         "media_storage": get_media_storage_mode(),
         "s3_configured": is_s3_configured(),
         "gmail_oauth_configured": is_gmail_oauth_configured(),
-        "total_catalog_movies": int(total_movies),
-        "indian_movies_count": int(indian_movies),
+        "total_catalog_movies": int(cat["total_movies"]),
+        "indian_movies_count": int(cat["indian_movies"]),
     }
 
 
@@ -1334,73 +1359,114 @@ def delete_avatar(user: dict[str, Any] = Depends(require_user)):
 # ---------------------------------------------------------------------------
 
 
+def _get_cached_home_base_rows(conn: Any, today: date) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    today_str = today.isoformat()
+    now_mono = time.monotonic()
+    if (
+        _HOME_FEED_CACHE.get("today") == today_str
+        and _HOME_FEED_CACHE.get("new_rows") is not None
+        and (now_mono - float(_HOME_FEED_CACHE.get("ts") or 0.0)) < _HOME_CACHE_TTL
+    ):
+        return _HOME_FEED_CACHE["new_rows"], _HOME_FEED_CACHE["upcoming_rows"]
+
+    recent_cutoff = (today - timedelta(days=150)).isoformat()
+    new_candidates = conn.execute(
+        """
+        SELECT * FROM movies
+        WHERE release_date != ''
+          AND release_date <= ?
+          AND release_date >= ?
+          AND TRIM(COALESCE(poster_url, '')) != ''
+        ORDER BY
+          CASE WHEN release_date >= ? THEN 0 ELSE 1 END,
+          popularity DESC,
+          release_date DESC
+        LIMIT 45
+        """,
+        (today_str, recent_cutoff, (today - timedelta(days=75)).isoformat()),
+    ).fetchall()
+
+    def _prefer_cached_posters(rows: list[Any], limit: int = 20) -> list[Any]:
+        with_jpg = [r for r in rows if (REAL_POSTERS_DIR / f"movie_{r['id']}.jpg").is_file()]
+        without_jpg = [r for r in rows if not (REAL_POSTERS_DIR / f"movie_{r['id']}.jpg").is_file()]
+        return (with_jpg + without_jpg)[:limit]
+
+    new_rows = _prefer_cached_posters(new_candidates, 20)
+    if len(new_rows) < 10:
+        new_rows = _prefer_cached_posters(
+            conn.execute(
+                """
+                SELECT * FROM movies
+                WHERE release_date != '' AND release_date <= ?
+                ORDER BY release_date DESC, popularity DESC
+                LIMIT 40
+                """,
+                (today_str,),
+            ).fetchall(),
+            20,
+        )
+
+    upcoming_candidates = conn.execute(
+        """
+        SELECT * FROM movies
+        WHERE release_date != ''
+          AND release_date > ?
+        ORDER BY
+          CASE WHEN TRIM(COALESCE(poster_url, '')) != '' THEN 0 ELSE 1 END,
+          release_date ASC,
+          popularity DESC
+        LIMIT 45
+        """,
+        (today_str,),
+    ).fetchall()
+    upcoming_rows = _prefer_cached_posters(upcoming_candidates, 20)
+
+    ser_new = [_serialize_movie(r) for r in new_rows]
+    ser_up = [_serialize_movie(r) for r in upcoming_rows]
+    _HOME_FEED_CACHE["today"] = today_str
+    _HOME_FEED_CACHE["new_rows"] = ser_new
+    _HOME_FEED_CACHE["upcoming_rows"] = ser_up
+    _HOME_FEED_CACHE["ts"] = now_mono
+    return ser_new, ser_up
+
+
 @app.get("/api/home")
-def get_home_feed(year: int | None = None, user: dict[str, Any] | None = Depends(get_optional_user)):
+def get_home_feed(
+    response: Response,
+    year: int | None = None,
+    include_stats: bool = True,
+    user: dict[str, Any] | None = Depends(get_optional_user),
+):
     uid = user["id"] if user else None
     today = date.today()
     today_str = today.isoformat()
-    recent_cutoff = (today - timedelta(days=150)).isoformat()
 
-    with db_session() as conn:
-        # New Releases: strictly ALREADY RELEASED (release_date <= today) within the last ~5 months,
-        # prioritizing verified real-poster headliners & newest dates (never last year's releases!)
-        new_candidates = conn.execute(
-            """
-            SELECT * FROM movies
-            WHERE release_date != ''
-              AND release_date <= ?
-              AND release_date >= ?
-              AND TRIM(COALESCE(poster_url, '')) != ''
-            ORDER BY
-              CASE WHEN release_date >= ? THEN 0 ELSE 1 END,
-              popularity DESC,
-              release_date DESC
-            LIMIT 45
-            """,
-            (today_str, recent_cutoff, (today - timedelta(days=75)).isoformat()),
-        ).fetchall()
+    now_mono = time.monotonic()
+    cache_warm = (
+        _HOME_FEED_CACHE.get("today") == today_str
+        and _HOME_FEED_CACHE.get("new_rows") is not None
+        and (now_mono - float(_HOME_FEED_CACHE.get("ts") or 0.0)) < _HOME_CACHE_TTL
+    )
 
-        def _prefer_cached_posters(rows: list[Any], limit: int = 20) -> list[Any]:
-            with_jpg = [r for r in rows if (REAL_POSTERS_DIR / f"movie_{r['id']}.jpg").is_file()]
-            without_jpg = [r for r in rows if not (REAL_POSTERS_DIR / f"movie_{r['id']}.jpg").is_file()]
-            return (with_jpg + without_jpg)[:limit]
-
-        new_rows = _prefer_cached_posters(new_candidates, 20)
-
-        # Fallback if a clean test DB hasn't synced live Wikipedia yet: still strictly <= today!
-        if len(new_rows) < 10:
-            new_rows = _prefer_cached_posters(
-                conn.execute(
-                    """
-                    SELECT * FROM movies
-                    WHERE release_date != '' AND release_date <= ?
-                    ORDER BY release_date DESC, popularity DESC
-                    LIMIT 40
-                    """,
-                    (today_str,),
-                ).fetchall(),
-                20,
+    if cache_warm and uid is None:
+        new_releases = [dict(m) for m in _HOME_FEED_CACHE["new_rows"]]
+        upcoming = [dict(m) for m in _HOME_FEED_CACHE["upcoming_rows"]]
+        stats = None
+    else:
+        with db_session() as conn:
+            raw_new, raw_up = _get_cached_home_base_rows(conn, today)
+            new_releases = [dict(m) for m in raw_new]
+            upcoming = [dict(m) for m in raw_up]
+            if uid is not None:
+                _hydrate_movies_for_user(conn, new_releases + upcoming, uid)
+            stats = (
+                _compute_user_stats(conn, uid, user["preferred_currency"], year=year)
+                if (user and include_stats)
+                else None
             )
 
-        # Upcoming Films: strictly FUTURE releases ONLY (release_date > today), soonest first!
-        upcoming_candidates = conn.execute(
-            """
-            SELECT * FROM movies
-            WHERE release_date != ''
-              AND release_date > ?
-            ORDER BY
-              CASE WHEN TRIM(COALESCE(poster_url, '')) != '' THEN 0 ELSE 1 END,
-              release_date ASC,
-              popularity DESC
-            LIMIT 45
-            """,
-            (today_str,),
-        ).fetchall()
-        upcoming_rows = _prefer_cached_posters(upcoming_candidates, 20)
-
-        new_releases = _hydrate_movies_for_user(conn, [_serialize_movie(r) for r in new_rows], uid)
-        upcoming = _hydrate_movies_for_user(conn, [_serialize_movie(r) for r in upcoming_rows], uid)
-        stats = _compute_user_stats(conn, uid, user["preferred_currency"], year=year) if user else None
+    if uid is None:
+        response.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=300"
 
     return {
         "today": today_str,
@@ -1408,7 +1474,7 @@ def get_home_feed(year: int | None = None, user: dict[str, Any] | None = Depends
         "upcoming": upcoming,
         "stats": stats,
         "sync_status": get_sync_status(),
-        "wrapped_status": compute_wrapped_availability(date.today().year),
+        "wrapped_status": compute_wrapped_availability(today.year),
     }
 
 
@@ -1434,6 +1500,7 @@ def trigger_release_sync(payload: ReleaseSyncRequest | None = None):
         max_per_list=payload.max_per_list if payload else 65,
         cache_priority_posters=True,
     )
+    _invalidate_catalog_caches()
     return {"sync": res, "status": get_sync_status()}
 
 
@@ -1855,6 +1922,14 @@ def delete_movie_log(movie_id: int, user: dict[str, Any] = Depends(require_user)
         )
         conn.execute(
             "DELETE FROM user_movie_logs WHERE user_id = ? AND movie_id = ?",
+            (user["id"], movie_id),
+        )
+        conn.execute(
+            """
+            UPDATE ticket_sync_events
+            SET source_channel = 'dismissed'
+            WHERE user_id = ? AND movie_id = ? AND source_channel != 'dismissed'
+            """,
             (user["id"], movie_id),
         )
         stats = _compute_user_stats(conn, user["id"], user["preferred_currency"])
@@ -2299,7 +2374,7 @@ def export_diary_csv(user: dict[str, Any] = Depends(require_user)):
 
 
 # ---------------------------------------------------------------------------
-# Annual Cinema Wrapped (Teaser after Dec 4 · Official Trigger on Dec 10)
+# Annual Cinema Wrapped (Exclusively LIVE Dec 10 – Dec 31 · Hidden Jan 1 – Dec 9)
 # ---------------------------------------------------------------------------
 
 
@@ -2312,10 +2387,13 @@ def get_wrapped_status(user: dict[str, Any] | None = Depends(get_optional_user))
             years = _build_dynamic_year_window(conn, user["id"], cur_yr)
     else:
         years = sorted(range(cur_yr - 5, cur_yr + 6), reverse=True)
+    current_avail = compute_wrapped_availability(cur_yr, today)
     return {
         "today": today.isoformat(),
         "current_year": cur_yr,
-        "current": compute_wrapped_availability(cur_yr, today),
+        "is_season_active": bool(current_avail.get("is_season_active")),
+        "is_visible": bool(current_avail.get("is_visible")),
+        "current": current_avail,
         "years": [compute_wrapped_availability(y, today) for y in years],
     }
 
@@ -2328,18 +2406,17 @@ def get_user_wrapped(
 ):
     """Return a user's dynamically calculated 7-card Cinema Wrapped archive.
 
-    Strict release gate:
-    - Past years (< current_year): always unlocked.
-    - Current year: teaser opens after Dec 4 (Dec 5–9); official trigger is Dec 10 onwards.
-    - Passing `?preview=1` returns early-access preview data clearly tagged `is_preview: true`
-      while keeping `availability.is_unlocked = false` prior to Dec 10.
+    Strict annual release window:
+    - Exclusively active & visible from December 10 through December 31 every year.
+    - Outside Dec 10–Dec 31 (Jan 1 – Dec 9), Wrapped is completely hidden & locked.
+    - During Dec 10–Dec 31, current year and past completed years are unlocked; future years stay locked.
     """
     today = date.today()
     if year < 1990 or year > today.year + 10:
         raise HTTPException(status_code=400, detail="Invalid Wrapped year.")
 
     availability = compute_wrapped_availability(year, today)
-    can_return_data = availability["is_unlocked"] or (preview and year <= today.year)
+    can_return_data = bool(availability["is_unlocked"])
 
     with db_session() as conn:
         available_years = _build_dynamic_year_window(conn, user["id"], today.year)
@@ -2352,7 +2429,7 @@ def get_user_wrapped(
     return {
         "year": year,
         "availability": availability,
-        "is_preview": bool(preview and not availability["is_unlocked"] and wrapped_data is not None),
+        "is_preview": False,
         "available_years": available_years,
         "wrapped": wrapped_data,
     }
@@ -2845,6 +2922,23 @@ def inbound_ticket_webhook(sync_token: str, payload: TicketWebhookPayload):
     return {"ok": True, **result}
 
 
+@app.delete("/api/integrations/tickets/events/{event_id}")
+def remove_ticket_sync_event(
+    event_id: int,
+    request: Request,
+    user: dict[str, Any] = Depends(require_user),
+):
+    """Remove a synced ticket event and cleanly undo its auto-logged visit/log entry."""
+    deleted = delete_ticket_sync_event(int(user["id"]), event_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Synced ticket event not found.")
+    base_url = _public_base_url(request)
+    portal_state = get_user_portal_state(int(user["id"]), base_url=base_url)
+    with db_session() as conn:
+        stats = _compute_user_stats(conn, int(user["id"]), user["preferred_currency"])
+    return {"ok": True, "stats": stats, "portal_state": portal_state}
+
+
 @app.get("/api/cron/sync-releases", include_in_schema=False)
 def cron_sync_releases(request: Request):
     """Daily cron invoked by Vercel Cron Jobs: syncs upcoming film releases AND connected Gmail tickets."""
@@ -2855,8 +2949,36 @@ def cron_sync_releases(request: Request):
             raise HTTPException(status_code=401, detail="Unauthorized cron request.")
     now_yr = date.today().year
     res = sync_releases_for_years([now_yr, now_yr + 1], max_per_list=60)
+    _invalidate_catalog_caches()
     gmail_res = sync_all_connected_gmail_users()
     return {"ok": True, "sync": res, "gmail_sync": gmail_res}
+
+
+# ---------------------------------------------------------------------------
+# Privacy Policy & Terms (Required for Google Cloud OAuth Consent Screen)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/privacy", include_in_schema=False)
+def serve_privacy_policy():
+    return HTMLResponse(
+        """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Privacy Policy — CineWrapped</title>
+<style>body{background:#000;color:#e5e5e5;font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:48px auto;padding:0 20px;line-height:1.65}h1,h2{color:#fff}a{color:#e50914}code{background:#151515;padding:2px 6px;border-radius:4px}</style>
+</head><body><h1>CineWrapped Privacy Policy</h1><p><strong>Effective Date:</strong> December 2026</p>
+<h2>1. What Data CineWrapped Collects</h2><p>CineWrapped stores your account details (name, username, email, hashed password, preferred currency, optional profile picture) and the movies, ratings, rewatches, ticket spends, watchlists, and lists you explicitly log.</p>
+<h2>2. Optional Gmail Read-Only Ticket Auto-Sync</h2><p>If you choose to connect Gmail, CineWrapped requests strictly read-only access (<code>gmail.readonly</code>) solely to search for confirmed cinema booking receipts from <strong>BookMyShow</strong>, <strong>District by Zomato</strong>, and <strong>Cinépolis India</strong>. We extract only the movie title, theatre name, show date/time, seat count, and total ticket price to add to your private CineWrapped Diary. We never read unrelated personal emails, never send or modify emails, never sell or share Google user data with third parties, and never use Google data to train AI/ML models.</p>
+<h2>3. Data Security &amp; Revocation</h2><p>OAuth tokens are encrypted at rest. You can disconnect Gmail anytime from <strong>Profile → Connect BMS / District → Disconnect</strong> or revoke access at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+<p><a href="/">← Back to CineWrapped</a></p></body></html>"""
+    )
+
+
+@app.get("/terms", include_in_schema=False)
+def serve_terms():
+    return HTMLResponse(
+        """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms of Service — CineWrapped</title>
+<style>body{background:#000;color:#e5e5e5;font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:48px auto;padding:0 20px;line-height:1.65}h1,h2{color:#fff}a{color:#e50914}</style>
+</head><body><h1>CineWrapped Terms of Service</h1><p>CineWrapped is a personal cinema diary, ticket spend tracker, and annual Cinema Wrapped generator. By creating an account, you agree to use the service lawfully and only connect email accounts that you personally own. CineWrapped is an independent tracker and is not affiliated with BookMyShow, District by Zomato, or Cinépolis India.</p><p><a href="/">← Back to CineWrapped</a></p></body></html>"""
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2881,3 +3003,4 @@ if (FRONTEND_DIR / "assets").is_dir():
 @app.get("/", include_in_schema=False)
 def serve_index():
     return FileResponse(str(FRONTEND_DIR / "index.html"))
+

@@ -2,7 +2,7 @@
  * Reusable CineWrapped UI components & modals
  */
 
-import { api } from "./api.js";
+import { api } from "./api.js?v=13";
 import {
   esc,
   formatMoney,
@@ -12,7 +12,7 @@ import {
   state,
   todayISO,
   userInitials,
-} from "./state.js";
+} from "./state.js?v=13";
 
 let _onDataChanged = () => {};
 export function setRefreshCallback(fn) {
@@ -664,10 +664,16 @@ function renderMovieModalContent(container, movie, { precheckWatched = false, op
                 : ""
             }
 
-            <div style="display:flex;justify-content:space-between;gap:10px;padding-top:4px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:4px;">
               ${
-                st.watched || st.liked || st.rating || st.money_spent !== null
-                  ? `<button type="button" class="btn btn-ghost btn-sm" id="delete-log-btn">Clear Log</button>`
+                st.watched ||
+                st.liked ||
+                st.rating !== null && st.rating !== undefined ||
+                st.money_spent !== null && st.money_spent !== undefined ||
+                visitsList.length > 0 ||
+                Boolean(st.theatre_location) ||
+                Boolean(st.notes)
+                  ? `<button type="button" class="btn btn-danger btn-sm" id="delete-log-btn" title="Completely remove this movie from your Diary, Watched count, and Spend">✕ Remove Movie Log</button>`
                   : `<span></span>`
               }
               <button type="submit" class="btn btn-primary" id="save-log-btn">Save Cinema Log</button>
@@ -948,8 +954,14 @@ function renderMovieModalContent(container, movie, { precheckWatched = false, op
         }
       });
     });
+
+    const rwTheatreInput = rwWrap.querySelector("#rw-theatre-location");
+    if (rwTheatreInput) attachTheatreAutocomplete(rwTheatreInput);
   }
   bindRewatchEvents();
+
+  const mainTheatreInput = container.querySelector("#log-theatre-location");
+  if (mainTheatreInput) attachTheatreAutocomplete(mainTheatreInput);
 
   container.querySelector("#quick-rewatch-pill-btn")?.addEventListener("click", () => {
     rewatchDrawerOpen = true;
@@ -1014,7 +1026,7 @@ function renderMovieModalContent(container, movie, { precheckWatched = false, op
     try {
       const res = await api.deleteMovieLog(movie.id);
       await refreshYearStats(res.stats);
-      showToast(`Cleared log for "${movie.title}"`);
+      showToast(`Removed "${movie.title}" from your Diary & Watched list`);
       closeAllModals();
       _onDataChanged();
     } catch (err) {
@@ -1724,8 +1736,12 @@ export async function openTicketPortalsModal() {
   }
 
   function renderPortalCard(p) {
-    const isBms = p.id === "bookmyshow";
-    const badgeCls = isBms ? "portal-brand-bms" : "portal-brand-district";
+    const badgeCls =
+      p.id === "bookmyshow"
+        ? "portal-brand-bms"
+        : p.id === "cinepolis"
+          ? "portal-brand-cinepolis"
+          : "portal-brand-district";
     return `
       <div class="portal-card ${p.connected ? "connected" : ""}" data-portal-card="${p.id}">
         <div class="portal-card-head">
@@ -1783,17 +1799,24 @@ export async function openTicketPortalsModal() {
   function render() {
     const bms = portalData.portals.bookmyshow;
     const dist = portalData.portals.district;
+    const cinepolis = portalData.portals.cinepolis;
+    const allPortals = [bms, dist, cinepolis].filter(Boolean);
     const gmail = portalData.gmail_oauth || { configured: false, connected: false, gmail_email: "", last_synced_at: "", callback_url: "" };
-    const bothConnected = bms.connected && dist.connected;
-    const anyConnected = bms.connected || dist.connected;
+    const allConnected = allPortals.every((p) => p.connected);
+    const anyConnected = allPortals.some((p) => p.connected);
     const events = portalData.events || [];
+    const portalBadge = (pid) => {
+      if (pid === "bookmyshow") return { cls: "portal-brand-bms", label: "BMS" };
+      if (pid === "cinepolis") return { cls: "portal-brand-cinepolis", label: "Cinépolis" };
+      return { cls: "portal-brand-district", label: "District" };
+    };
 
     content.innerHTML = `
       <button type="button" class="modal-close" id="form-modal-close" aria-label="Close modal">${ICONS.close}</button>
       <p class="section-eyebrow" style="margin-bottom:4px;">Ticket Sync Portals</p>
-      <h2 class="section-title" id="form-modal-title" style="margin-bottom:8px;">Connect BookMyShow &amp; District</h2>
+      <h2 class="section-title" id="form-modal-title" style="margin-bottom:8px;">Connect BookMyShow, District &amp; Cinépolis</h2>
       <p class="field-hint" style="margin-bottom:14px;">
-        Connect your Gmail once and CineWrapped automatically logs movie title, theatre venue, show date, seats, and ₹ ticket spend for every <strong>BookMyShow</strong> &amp; <strong>District by Zomato</strong> booking — zero scripts or manual setup needed.
+        Connect your Gmail once and CineWrapped scans <strong>strictly</strong> for confirmed movie ticket emails from <strong>BookMyShow</strong>, <strong>District by Zomato</strong>, and <strong>Cinépolis India</strong> — automatically ignoring offers, ads, OTPs, and cancellations.
       </p>
 
       <!-- 1-Click Built-In Gmail Auto-Sync Card -->
@@ -1810,10 +1833,10 @@ export async function openTicketPortalsModal() {
             <p class="field-hint" style="margin:4px 0 0;">
               ${
                 gmail.connected
-                  ? `Scans read-only for BookMyShow &amp; District booking confirmations automatically when you open CineWrapped + daily in the background.${gmail.last_synced_at ? ` Last synced: ${esc(gmail.last_synced_at.slice(0, 16).replace("T", " "))} UTC` : ""}`
+                  ? `Scans read-only strictly from BookMyShow, District &amp; Cinépolis / CinépolisIndia booking confirmations on app open + daily.${gmail.last_synced_at ? ` Last synced: ${esc(gmail.last_synced_at.slice(0, 16).replace("T", " "))} UTC` : ""}`
                   : gmail.configured
-                    ? "Click once to grant read-only Gmail access. CineWrapped automatically detects every BookMyShow & District booking email — no scripts or triggers required."
-                    : "Site owner: add free GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET once in Vercel Environment Variables so every user gets 1-click Gmail auto-sync with zero manual scripts."
+                    ? "Click once to grant read-only Gmail access. CineWrapped scans ONLY confirmed tickets from BookMyShow, District & Cinépolis India — zero scripts or manual triggers."
+                    : "Site owner: add free GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET once in Vercel Environment Variables so every user gets 1-click Gmail auto-sync."
               }
             </p>
             ${gmail.last_error ? `<p class="field-hint" style="margin:6px 0 0;color:var(--crimson);">Sync note: ${esc(gmail.last_error)}</p>` : ""}
@@ -1845,18 +1868,17 @@ export async function openTicketPortalsModal() {
 
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:14px 0 12px;">
         <span class="status-badge ${anyConnected ? "ok" : "warn"}">
-          ${bothConnected ? "Both BMS & District Connected" : anyConnected ? `${portalData.connected_portals.map((k) => portalData.portals[k].short_name).join(" + ")} Connected` : "No portals connected yet"}
+          ${allConnected ? "BMS, District & Cinépolis Connected" : anyConnected ? `${portalData.connected_portals.map((k) => portalData.portals[k]?.short_name || k).join(" + ")} Connected` : "No portals connected yet"}
         </span>
         ${
-          !bothConnected
-            ? `<button type="button" class="btn btn-secondary btn-sm" id="connect-both-portals-btn">Enable Both BMS &amp; District</button>`
+          !allConnected
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="connect-both-portals-btn">Enable All 3 Platforms</button>`
             : ""
         }
       </div>
 
       <div class="portal-cards-grid">
-        ${renderPortalCard(bms)}
-        ${renderPortalCard(dist)}
+        ${allPortals.map((p) => renderPortalCard(p)).join("")}
       </div>
 
       <div class="profile-section-divider"></div>
@@ -1871,6 +1893,7 @@ export async function openTicketPortalsModal() {
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-ghost btn-sm" id="sample-bms-btn">Test Sample BMS</button>
             <button type="button" class="btn btn-ghost btn-sm" id="sample-district-btn">Test Sample District</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sample-cinepolis-btn">Test Sample Cinépolis</button>
           </div>
         </div>
 
@@ -1879,9 +1902,10 @@ export async function openTicketPortalsModal() {
             <div class="field">
               <label for="tp-portal">Portal Source</label>
               <select class="select" id="tp-portal">
-                <option value="auto">Auto-Detect (BookMyShow / District)</option>
+                <option value="auto">Auto-Detect (BMS / District / Cinépolis)</option>
                 <option value="bookmyshow">BookMyShow (BMS)</option>
                 <option value="district">District by Zomato</option>
+                <option value="cinepolis">Cinépolis India</option>
               </select>
             </div>
             <div class="field">
@@ -1891,8 +1915,8 @@ export async function openTicketPortalsModal() {
           </div>
 
           <div class="field">
-            <label for="tp-raw-text">Or Paste BMS / District Confirmation Email, SMS, or WhatsApp Text</label>
-            <textarea class="textarea" id="tp-raw-text" rows="4" placeholder="Paste your BookMyShow or District booking receipt (Movie, Venue, Date, Seats, Total Paid ₹)..."></textarea>
+            <label for="tp-raw-text">Or Paste BMS / District / Cinépolis Confirmation Email, SMS, or WhatsApp Text</label>
+            <textarea class="textarea" id="tp-raw-text" rows="4" placeholder="Paste your BookMyShow, District, or Cinépolis booking receipt (Movie, Venue, Date, Seats, Total Paid ₹)..."></textarea>
           </div>
 
           <div id="tp-result"></div>
@@ -1915,7 +1939,7 @@ export async function openTicketPortalsModal() {
           <p class="field-hint" style="margin:0 0 10px;">
             Only needed if you prefer custom iOS Shortcuts, Android MacroDroid, Zapier, or a self-hosted Google Apps Script instead of 1-Click Gmail Auto-Sync above.
           </p>
-          ${[bms, dist]
+          ${allPortals
             .map(
               (p) => `
             <div class="webhook-row">
@@ -1950,11 +1974,12 @@ export async function openTicketPortalsModal() {
           <p class="section-eyebrow" style="margin:0 0 8px;">Recently Synced Tickets (${events.length})</p>
           <div class="synced-events-list">
             ${events
-              .slice(0, 6)
-              .map(
-                (ev) => `
+              .slice(0, 8)
+              .map((ev) => {
+                const b = portalBadge(ev.portal);
+                return `
               <div class="synced-event-row">
-                <span class="portal-brand-badge ${ev.portal === "bookmyshow" ? "portal-brand-bms" : "portal-brand-district"}">${ev.portal === "bookmyshow" ? "BMS" : "District"}</span>
+                <span class="portal-brand-badge ${b.cls}">${b.label}</span>
                 <div style="min-width:0;flex:1;">
                   <div style="font-weight:700;font-size:0.86rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.movie_title)}</div>
                   <div class="field-hint" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -1964,9 +1989,10 @@ export async function openTicketPortalsModal() {
                 <div style="font-family:var(--font-mono);font-weight:700;color:var(--emerald);white-space:nowrap;">
                   ${ev.money_spent > 0 ? esc(formatMoney(ev.money_spent, ev.currency || "INR")) : "—"}
                 </div>
+                <button type="button" class="btn btn-danger btn-sm synced-event-del-btn" data-delete-ticket-event="${ev.id}" title="Remove this synced ticket from Diary" aria-label="Remove synced ticket ${esc(ev.movie_title)}">✕</button>
               </div>
-            `
-              )
+            `;
+              })
               .join("")}
           </div>
         </div>
@@ -1976,6 +2002,25 @@ export async function openTicketPortalsModal() {
     `;
 
     content.querySelector("#form-modal-close")?.addEventListener("click", closePortals);
+
+    // Remove a wrongly-synced or unwanted ticket event in 1 click
+    content.querySelectorAll("[data-delete-ticket-event]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const eid = Number(btn.dataset.deleteTicketEvent);
+        btn.disabled = true;
+        try {
+          const res = await api.deleteTicketEvent(eid);
+          if (res.portal_state) portalData = res.portal_state;
+          if (res.stats) state.stats = res.stats;
+          showToast("Synced ticket removed from Diary.", "default");
+          render();
+          _onDataChanged();
+        } catch (err) {
+          showToast(err.message, "error");
+          btn.disabled = false;
+        }
+      });
+    });
 
     // 1-Click Automated Gmail OAuth Connect
     content.querySelector("#gmail-connect-btn")?.addEventListener("click", async (e) => {
@@ -2012,7 +2057,7 @@ export async function openTicketPortalsModal() {
             "success"
           );
         } else {
-          showToast("Gmail is up to date — no new BookMyShow/District tickets found.", "default");
+          showToast("Gmail is up to date — no new BMS, District, or Cinépolis tickets found.", "default");
         }
         render();
         _onDataChanged();
@@ -2040,13 +2085,13 @@ export async function openTicketPortalsModal() {
       }
     });
 
-    // Connect Both button
+    // Enable All 3 Portals button
     content.querySelector("#connect-both-portals-btn")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
       btn.textContent = "Connecting…";
       try {
-        for (const pid of ["bookmyshow", "district"]) {
+        for (const pid of ["bookmyshow", "district", "cinepolis"]) {
           const emailVal = content.querySelector(`#portal-email-${pid}`)?.value.trim() || state.user.email;
           const cityVal = content.querySelector(`#portal-city-${pid}`)?.value.trim() || "";
           const res = await api.updateTicketPortal(pid, {
@@ -2059,13 +2104,13 @@ export async function openTicketPortalsModal() {
           portalData = res;
           if (res.stats) state.stats = res.stats;
         }
-        showToast("Connected both BookMyShow & District", "success");
+        showToast("Enabled BookMyShow, District & Cinépolis India", "success");
         render();
         _onDataChanged();
       } catch (err) {
         showToast(err.message, "error");
         btn.disabled = false;
-        btn.textContent = "Connect Both BMS & District";
+        btn.textContent = "Enable All 3 Platforms";
       }
     });
 
@@ -2155,7 +2200,7 @@ export async function openTicketPortalsModal() {
       });
     });
 
-    // Sample BMS / District buttons
+    // Sample BMS / District / Cinépolis buttons
     const fillSample = (key) => {
       const sample = sampleReceipts?.[key];
       if (!sample) return;
@@ -2169,6 +2214,7 @@ export async function openTicketPortalsModal() {
     };
     content.querySelector("#sample-bms-btn")?.addEventListener("click", () => fillSample("bookmyshow"));
     content.querySelector("#sample-district-btn")?.addEventListener("click", () => fillSample("district"));
+    content.querySelector("#sample-cinepolis-btn")?.addEventListener("click", () => fillSample("cinepolis"));
 
     // Parse & import ticket confirmation form
     content.querySelector("#ticket-parse-form")?.addEventListener("submit", async (e) => {
@@ -2307,6 +2353,239 @@ export function syncTheatreDatalist() {
   const dl = document.getElementById("theatre-suggestions");
   if (!dl) return;
   dl.innerHTML = (state.meta.theatres || []).map((t) => `<option value="${esc(t)}"></option>`).join("");
+}
+
+const THEATRE_SYNONYMS = {
+  bangalore: ["bengaluru", "bangalore"],
+  bengaluru: ["bengaluru", "bangalore"],
+  blr: ["bengaluru", "bangalore"],
+  hyd: ["hyderabad"],
+  hyderabad: ["hyderabad"],
+  vja: ["vijayawada"],
+  bza: ["vijayawada"],
+  bezawada: ["vijayawada"],
+  vijayawada: ["vijayawada"],
+  madras: ["chennai"],
+  maa: ["chennai"],
+  chennai: ["chennai"],
+  vizag: ["visakhapatnam"],
+  bombay: ["mumbai"],
+  gurgaon: ["gurugram", "delhi"],
+  ncr: ["delhi", "gurugram"],
+};
+
+function _normTheatre(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function _extractTheatreCity(name) {
+  const em = String(name || "").split("—");
+  if (em.length >= 2) return em[em.length - 1].trim();
+  const comma = String(name || "").split(",");
+  if (comma.length >= 2) {
+    const tail = comma[comma.length - 1].trim();
+    if (tail.length <= 24) return tail;
+  }
+  return "";
+}
+
+/**
+ * Attach a rich, instant-filter theatre autocomplete dropdown (covering Bengaluru/Bangalore,
+ * Hyderabad, Chennai, Vijayawada & more) while allowing 100% free manual entry for any custom theatre.
+ */
+export function attachTheatreAutocomplete(inputEl, { onSelect } = {}) {
+  if (!inputEl || inputEl.dataset.theatreAcBound === "1") return;
+  inputEl.dataset.theatreAcBound = "1";
+  // Disable native datalist popup on enhanced inputs to avoid double menus while keeping <datalist> synced
+  inputEl.removeAttribute("list");
+  inputEl.setAttribute("autocomplete", "off");
+
+  const parent = inputEl.parentElement;
+  if (parent) parent.classList.add("theatre-ac-wrap");
+
+  const menu = document.createElement("div");
+  menu.className = "theatre-ac-menu";
+  menu.hidden = true;
+  menu.setAttribute("role", "listbox");
+  (parent || document.body).appendChild(menu);
+
+  let activeCity = "";
+  let activeIndex = -1;
+  let renderedItems = [];
+
+  const CITIES = [
+    { key: "", label: "All Cities" },
+    { key: "bengaluru", label: "Bengaluru" },
+    { key: "hyderabad", label: "Hyderabad" },
+    { key: "chennai", label: "Chennai" },
+    { key: "vijayawada", label: "Vijayawada" },
+  ];
+
+  function getMatches(rawQuery) {
+    const list = state.meta.theatres || [];
+    const qNorm = _normTheatre(rawQuery);
+    const tokens = qNorm.split(/\s+/).filter(Boolean);
+
+    const scored = [];
+    for (let i = 0; i < list.length; i++) {
+      const label = list[i];
+      const norm = _normTheatre(label);
+      if (activeCity && !norm.includes(activeCity)) continue;
+      if (tokens.length > 0) {
+        let allMatch = true;
+        for (const tok of tokens) {
+          const alts = THEATRE_SYNONYMS[tok] || [tok];
+          if (!alts.some((a) => norm.includes(a))) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (!allMatch) continue;
+      }
+      let score = i;
+      if (qNorm && norm.startsWith(qNorm)) score -= 5000;
+      else if (tokens.length && norm.startsWith(tokens[0])) score -= 2000;
+      scored.push({ label, score });
+    }
+    scored.sort((a, b) => a.score - b.score);
+    return scored.slice(0, 32).map((x) => x.label);
+  }
+
+  function closeMenu() {
+    menu.hidden = true;
+    activeIndex = -1;
+  }
+
+  function choose(value) {
+    inputEl.value = value;
+    closeMenu();
+    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    if (typeof onSelect === "function") onSelect(value);
+  }
+
+  function renderMenu() {
+    if (inputEl.readOnly || inputEl.disabled) {
+      closeMenu();
+      return;
+    }
+    const raw = inputEl.value.trim();
+    const matches = getMatches(raw);
+    const exactExists = raw && matches.some((m) => _normTheatre(m) === _normTheatre(raw));
+    renderedItems = [...matches];
+    const showCustom = Boolean(raw && !exactExists);
+    if (showCustom) renderedItems.push(raw);
+
+    const cityBar = `
+      <div class="theatre-ac-cities" role="group" aria-label="Filter theatres by city">
+        ${CITIES.map(
+          (c) => `
+          <button type="button" class="theatre-ac-city-pill ${activeCity === c.key ? "active" : ""}" data-ac-city="${c.key}">
+            ${esc(c.label)}
+          </button>
+        `
+        ).join("")}
+      </div>
+    `;
+
+    const rowsHTML = matches
+      .map((name, idx) => {
+        const city = _extractTheatreCity(name);
+        const venue = city && name.includes("—") ? name.split("—")[0].trim() : name;
+        return `
+          <button type="button" class="theatre-ac-item ${idx === activeIndex ? "active" : ""}" role="option" data-ac-idx="${idx}">
+            <span class="theatre-ac-name">${esc(venue)}</span>
+            ${city ? `<span class="theatre-ac-city">${esc(city)}</span>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+
+    const customHTML = showCustom
+      ? `
+        <button type="button" class="theatre-ac-item theatre-ac-custom ${matches.length === activeIndex ? "active" : ""}" role="option" data-ac-idx="${matches.length}">
+          <span class="theatre-ac-name">+ Use custom theatre: "${esc(raw)}"</span>
+          <span class="theatre-ac-city">Custom</span>
+        </button>
+      `
+      : "";
+
+    const emptyHTML =
+      !matches.length && !showCustom
+        ? `<div class="theatre-ac-empty">Start typing a theatre or city (e.g. Bengaluru, Hyderabad, Chennai, Vijayawada) — or type any custom venue.</div>`
+        : "";
+
+    menu.innerHTML = `${cityBar}<div class="theatre-ac-list">${rowsHTML}${customHTML}${emptyHTML}</div>`;
+    menu.hidden = false;
+
+    menu.querySelectorAll("[data-ac-city]").forEach((pill) => {
+      pill.addEventListener("mousedown", (e) => e.preventDefault());
+      pill.addEventListener("click", (e) => {
+        e.preventDefault();
+        activeCity = pill.dataset.acCity || "";
+        activeIndex = -1;
+        renderMenu();
+        inputEl.focus();
+      });
+    });
+
+    menu.querySelectorAll("[data-ac-idx]").forEach((itemBtn) => {
+      itemBtn.addEventListener("mousedown", (e) => e.preventDefault());
+      itemBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        const idx = Number(itemBtn.dataset.acIdx);
+        if (renderedItems[idx] !== undefined) choose(renderedItems[idx]);
+      });
+    });
+  }
+
+  inputEl.addEventListener("focus", () => {
+    if (!inputEl.readOnly && !inputEl.disabled) renderMenu();
+  });
+
+  inputEl.addEventListener("input", () => {
+    activeIndex = -1;
+    renderMenu();
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (menu.hidden) {
+      if (e.key === "ArrowDown" && !inputEl.readOnly) {
+        e.preventDefault();
+        renderMenu();
+      }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (renderedItems.length) {
+        activeIndex = (activeIndex + 1) % renderedItems.length;
+        renderMenu();
+        menu.querySelector(`[data-ac-idx="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (renderedItems.length) {
+        activeIndex = (activeIndex - 1 + renderedItems.length) % renderedItems.length;
+        renderMenu();
+        menu.querySelector(`[data-ac-idx="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter" && activeIndex >= 0 && renderedItems[activeIndex] !== undefined) {
+      e.preventDefault();
+      choose(renderedItems[activeIndex]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+    }
+  });
+
+  inputEl.addEventListener("blur", () => {
+    setTimeout(() => closeMenu(), 120);
+  });
 }
 
 export function syncActorDatalist() {

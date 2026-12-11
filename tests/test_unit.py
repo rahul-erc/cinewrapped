@@ -305,43 +305,58 @@ class CineLedgerV4UnitTests(unittest.TestCase):
 
     def test_wrapped_december_release_gate(self) -> None:
         from datetime import date
-        from app.wrapped import compute_wrapped_availability
+        from app.config import POPULAR_THEATRES
+        from app.wrapped import compute_wrapped_availability, is_wrapped_season_active
 
-        # Dec 4 -> locked (teaser opens strictly AFTER Dec 4th)
-        d4 = compute_wrapped_availability(2026, today=date(2026, 12, 4))
-        self.assertEqual(d4["status"], "locked")
-        self.assertFalse(d4["is_teaser_active"])
-        self.assertFalse(d4["is_unlocked"])
+        # Jan 1, Jul 15, Dec 5, Dec 9 -> strictly HIDDEN & locked (outside Dec 10 – Dec 31)
+        for off_day in (date(2026, 1, 1), date(2026, 7, 15), date(2026, 12, 5), date(2026, 12, 9)):
+            self.assertFalse(is_wrapped_season_active(off_day))
+            st = compute_wrapped_availability(2026, today=off_day)
+            self.assertEqual(st["status"], "hidden")
+            self.assertFalse(st["is_season_active"])
+            self.assertFalse(st["is_visible"])
+            self.assertFalse(st["is_unlocked"])
 
-        # Dec 5 -> countdown teaser active, still NOT officially unlocked
-        d5 = compute_wrapped_availability(2026, today=date(2026, 12, 5))
-        self.assertEqual(d5["status"], "countdown")
-        self.assertTrue(d5["is_teaser_active"])
-        self.assertFalse(d5["is_unlocked"])
-        self.assertEqual(d5["days_until_unlock"], 5)
-
-        # Dec 8 & Dec 9 -> countdown teaser active
-        d8 = compute_wrapped_availability(2026, today=date(2026, 12, 8))
-        self.assertEqual(d8["status"], "countdown")
-        self.assertEqual(d8["days_until_unlock"], 2)
         d9 = compute_wrapped_availability(2026, today=date(2026, 12, 9))
-        self.assertEqual(d9["status"], "countdown")
         self.assertEqual(d9["days_until_unlock"], 1)
 
-        # Dec 10 -> officially triggers & unlocks!
-        d10 = compute_wrapped_availability(2026, today=date(2026, 12, 10))
-        self.assertEqual(d10["status"], "unlocked")
-        self.assertTrue(d10["is_unlocked"])
-        self.assertTrue(d10["auto_triggered"])
-        self.assertEqual(d10["days_until_unlock"], 0)
+        # Dec 10 through Dec 31 -> LIVE, VISIBLE & UNLOCKED!
+        for live_day in (date(2026, 12, 10), date(2026, 12, 20), date(2026, 12, 31)):
+            self.assertTrue(is_wrapped_season_active(live_day))
+            st = compute_wrapped_availability(2026, today=live_day)
+            self.assertEqual(st["status"], "unlocked")
+            self.assertTrue(st["is_season_active"])
+            self.assertTrue(st["is_visible"])
+            self.assertTrue(st["is_unlocked"])
+            self.assertTrue(st["auto_triggered"])
+            self.assertEqual(st["days_until_unlock"], 0)
 
-        # Past completed years are always unlocked; future years stay locked
-        past = compute_wrapped_availability(2025, today=date(2026, 2, 14))
-        self.assertEqual(past["status"], "unlocked")
-        self.assertTrue(past["is_unlocked"])
+        # Past year unlocked during Dec 10–31, auto-hidden again on Jan 1!
+        past_in_season = compute_wrapped_availability(2025, today=date(2026, 12, 15))
+        self.assertEqual(past_in_season["status"], "unlocked")
+        self.assertTrue(past_in_season["is_unlocked"])
+        self.assertTrue(past_in_season["is_visible"])
+
+        jan1_next = compute_wrapped_availability(2026, today=date(2027, 1, 1))
+        self.assertEqual(jan1_next["status"], "hidden")
+        self.assertFalse(jan1_next["is_season_active"])
+        self.assertFalse(jan1_next["is_visible"])
+        self.assertFalse(jan1_next["is_unlocked"])
+
         future = compute_wrapped_availability(2027, today=date(2026, 12, 15))
         self.assertEqual(future["status"], "future")
         self.assertFalse(future["is_unlocked"])
+
+        # Curated Indian theatre directory coverage (Bengaluru, Hyderabad, Chennai, Vijayawada)
+        self.assertGreaterEqual(len(POPULAR_THEATRES), 180)
+        joined = "\n".join(POPULAR_THEATRES).lower()
+        for city_check in ("bengaluru", "hyderabad", "chennai", "vijayawada"):
+            city_count = sum(1 for t in POPULAR_THEATRES if city_check in t.lower())
+            self.assertGreaterEqual(city_count, 25, f"Expected >= 25 theatres for {city_check}, got {city_count}")
+        self.assertIn("capital cinemas, trendset mall", joined)
+        self.assertIn("amb cinemas", joined)
+        self.assertIn("sathyam cinemas", joined)
+        self.assertIn("orion mall", joined)
 
     def test_wrapped_venue_parser_streak_and_personality(self) -> None:
         from app.wrapped import (
@@ -589,8 +604,85 @@ class CineLedgerV4UnitTests(unittest.TestCase):
         self.assertIn("Kalki 2898 AD", parsed_parts["text"])
         self.assertIn("₹650", parsed_parts["text"])
 
+    def test_strict_gmail_ticketing_filter_and_cinepolis_support(self) -> None:
+        from app.ticket_sync import is_verified_ticketing_email, parse_ticket_confirmation
+
+        # 1. Promotional BMS newsletter MUST be rejected (prevents importing unwatched movies!)
+        ok_promo, _ = is_verified_ticketing_email(
+            "BookMyShow <offers@bookmyshow.com>",
+            "Now Showing — Pushpa 2! Flat 20% off tickets!",
+            "Book now on BookMyShow and get cashback on your movie tickets. Screen your favorite film!",
+        )
+        self.assertFalse(ok_promo)
+
+        # 2. Cancelled / Refund email MUST be rejected
+        ok_cancel, _ = is_verified_ticketing_email(
+            "tickets@bookmyshow.com",
+            "Booking Cancelled — Refund Initiated for Ramayana",
+            "Your Booking ID BMS991122 has been cancelled. Refund of Rs. 680 processed.",
+        )
+        self.assertFalse(ok_cancel)
+
+        # 3. Zomato food delivery email MUST be rejected
+        ok_food, _ = is_verified_ticketing_email(
+            "Zomato <noreply@zomato.com>",
+            "Order Confirmed — Biryani House",
+            "Order ID ZOM12345. Your food order is confirmed! Delivery partner assigned. Total Paid Rs. 420.",
+        )
+        self.assertFalse(ok_food)
+
+        # 4. Random third-party bank email mentioning BookMyShow MUST be rejected
+        ok_bank, _ = is_verified_ticketing_email(
+            "HDFC Bank <alerts@hdfcbank.net>",
+            "Get 1+1 BookMyShow Movie Tickets Confirmed with your card!",
+            "Booking ID Offer: Enjoy Rs. 500 off BookMyShow tickets.",
+        )
+        self.assertFalse(ok_bank)
+
+        # 5. Real Cinépolis India (cinepolisindia.com) e-ticket MUST PASS & parse accurately
+        ok_cp, cp_portal = is_verified_ticketing_email(
+            "Cinépolis India <noreply@cinepolisindia.com>",
+            "Cinépolis E-Ticket Confirmed — Kalki 2898 AD",
+            "Confirmation Number\nCIN8823410\nMovie\nKalki 2898 AD (Telugu)\nCinema: Cinépolis Lulu Mall, Kochi (Audi 3)\nShow Date: 09 Dec 2026\nShow Time: 07:15 PM\nSeats: G4, G5\nGrand Total\n₹740.00",
+        )
+        self.assertTrue(ok_cp)
+        self.assertEqual(cp_portal, "cinepolis")
+        parsed_cp = parse_ticket_confirmation(
+            "Confirmation Number\nCIN8823410\nMovie\nKalki 2898 AD (Telugu)\nCinema: Cinépolis Lulu Mall, Kochi (Audi 3)\nShow Date: 09 Dec 2026\nShow Time: 07:15 PM\nSeats: G4, G5\nGrand Total\n₹740.00",
+            subject="Cinépolis E-Ticket Confirmed — Kalki 2898 AD",
+            sender="Cinépolis India <noreply@cinepolisindia.com>",
+            strict_email_mode=True,
+        )
+        self.assertEqual(parsed_cp["portal"], "cinepolis")
+        self.assertEqual(parsed_cp["movie_title"], "Kalki 2898 AD")
+        self.assertEqual(parsed_cp["booking_id"], "CIN8823410")
+        self.assertEqual(parsed_cp["money_spent"], 740.0)
+        self.assertIn("Cinépolis", parsed_cp["theatre_location"])
+
+        # 6. Real multiline HTML BookMyShow receipt (title above language/format line) MUST PASS
+        bms_html = (
+            "<div><h2>Your tickets are confirmed!</h2>"
+            "<table><tr><td>Ramayana</td></tr><tr><td>(UA 13+) Hindi, IMAX 2D</td></tr>"
+            "<tr><td>AMB Cinemas: Gachibowli, Hyderabad (Screen 1)</td></tr>"
+            "<tr><td>10 Dec 2026 | 08:00 PM</td></tr>"
+            "<tr><td>BOOKING ID</td><td>W7K9821</td></tr>"
+            "<tr><td>Seats: J10, J11 (2 Tickets)</td></tr>"
+            "<tr><td>AMOUNT PAID</td><td>Rs. 1,120.00</td></tr></table></div>"
+        )
+        parsed_bms = parse_ticket_confirmation(
+            bms_html,
+            subject="Your BookMyShow Tickets!",
+            sender="BookMyShow <tickets@bookmyshow.com>",
+            strict_email_mode=True,
+        )
+        self.assertEqual(parsed_bms["portal"], "bookmyshow")
+        self.assertEqual(parsed_bms["movie_title"], "Ramayana")
+        self.assertEqual(parsed_bms["booking_id"], "W7K9821")
+        self.assertEqual(parsed_bms["money_spent"], 1120.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

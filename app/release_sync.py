@@ -480,26 +480,51 @@ def _ensure_sync_state_table(conn) -> None:
     )
 
 
+_SYNC_STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_SYNC_STATUS_TTL_SECONDS = 120.0
+
+
+def invalidate_sync_status_cache() -> None:
+    _SYNC_STATUS_CACHE["ts"] = 0.0
+    _SYNC_STATUS_CACHE["data"] = None
+
+
 def refresh_all_release_statuses(today: date | None = None) -> int:
-    """Recompute release_status across every movie against today's real date (batched for fast cloud cold starts)."""
+    """Recompute release_status server-side in a single SQL UPDATE (zero row transfer over WAN)."""
     ref = today or date.today()
-    buckets: dict[str, list[int]] = {}
+    today_str = ref.isoformat()
+    recent_cutoff = (ref - timedelta(days=150)).isoformat()
+    cur_yr = str(ref.year)
+    expected_expr = """
+        CASE
+            WHEN LENGTH(TRIM(COALESCE(release_date, ''))) >= 10 THEN
+                CASE
+                    WHEN SUBSTR(TRIM(release_date), 1, 10) > ? THEN 'upcoming'
+                    WHEN SUBSTR(TRIM(release_date), 1, 10) >= ? THEN 'new_release'
+                    ELSE 'released'
+                END
+            WHEN LENGTH(TRIM(COALESCE(release_date, ''))) >= 4 THEN
+                CASE
+                    WHEN SUBSTR(TRIM(release_date), 1, 4) > ? THEN 'upcoming'
+                    WHEN SUBSTR(TRIM(release_date), 1, 4) = ? THEN 'new_release'
+                    ELSE 'released'
+                END
+            ELSE 'released'
+        END
+    """
+    params = (today_str, recent_cutoff, cur_yr, cur_yr, today_str, recent_cutoff, cur_yr, cur_yr)
     with db_session() as conn:
-        rows = conn.execute("SELECT id, release_date, release_status FROM movies").fetchall()
-        for r in rows:
-            expected = compute_release_status(r["release_date"], ref)
-            if expected != r["release_status"]:
-                buckets.setdefault(expected, []).append(int(r["id"]))
-        changed = 0
-        for status_val, ids in buckets.items():
-            for i in range(0, len(ids), 250):
-                chunk = ids[i : i + 250]
-                placeholders = ",".join("?" for _ in chunk)
-                conn.execute(
-                    f"UPDATE movies SET release_status = ? WHERE id IN ({placeholders})",
-                    [status_val, *chunk],
-                )
-                changed += len(chunk)
+        cur = conn.execute(
+            f"""
+            UPDATE movies
+            SET release_status = {expected_expr}
+            WHERE release_status IS NULL OR release_status != ({expected_expr})
+            """,
+            params,
+        )
+        changed = int(cur.rowcount or 0)
+    if changed > 0:
+        invalidate_sync_status_cache()
     return changed
 
 
@@ -711,6 +736,7 @@ def sync_releases_for_years(
                 "tmdb_enabled": is_tmdb_configured(),
             }
         )
+        invalidate_sync_status_cache()
         return dict(_SYNC_RUNTIME_STATE)
     finally:
         _SYNC_RUNTIME_STATE["status"] = "idle"
@@ -718,13 +744,27 @@ def sync_releases_for_years(
 
 
 def get_sync_status() -> dict[str, Any]:
+    now_mono = time.monotonic()
+    today_str = date.today().isoformat()
+    cached = _SYNC_STATUS_CACHE.get("data")
+    if (
+        cached is not None
+        and cached.get("today") == today_str
+        and (now_mono - float(_SYNC_STATUS_CACHE.get("ts") or 0.0)) < _SYNC_STATUS_TTL_SECONDS
+    ):
+        return {**cached, "status": _SYNC_RUNTIME_STATE["status"]}
+
     with db_session() as conn:
-        _ensure_sync_state_table(conn)
         row = conn.execute("SELECT last_synced_at, years_synced, added_count, updated_count FROM sync_state WHERE id = 1").fetchone()
-        total_movies = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
-        today_str = date.today().isoformat()
-        upcoming_cnt = conn.execute("SELECT COUNT(*) FROM movies WHERE release_date > ?", (today_str,)).fetchone()[0]
-        decade_cnt = conn.execute("SELECT COUNT(*) FROM movies WHERE release_year >= 2020").fetchone()[0]
+        counts = conn.execute(
+            """
+            SELECT COUNT(*) AS total_movies,
+                   SUM(CASE WHEN release_date > ? THEN 1 ELSE 0 END) AS upcoming_cnt,
+                   SUM(CASE WHEN release_year >= 2020 THEN 1 ELSE 0 END) AS decade_cnt
+            FROM movies
+            """,
+            (today_str,),
+        ).fetchone()
     state = dict(_SYNC_RUNTIME_STATE)
     if row and row["last_synced_at"]:
         state["last_synced_at"] = row["last_synced_at"]
@@ -733,9 +773,11 @@ def get_sync_status() -> dict[str, Any]:
         except Exception:
             pass
     state["today"] = today_str
-    state["total_movies"] = int(total_movies)
-    state["decade_movies_count"] = int(decade_cnt)
-    state["upcoming_movies_count"] = int(upcoming_cnt)
+    state["total_movies"] = int(counts["total_movies"] or 0)
+    state["decade_movies_count"] = int(counts["decade_cnt"] or 0)
+    state["upcoming_movies_count"] = int(counts["upcoming_cnt"] or 0)
+    _SYNC_STATUS_CACHE["data"] = dict(state)
+    _SYNC_STATUS_CACHE["ts"] = now_mono
     return state
 
 

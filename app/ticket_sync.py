@@ -26,7 +26,7 @@ from typing import Any
 
 from .database import db_session
 
-VALID_PORTALS = ("bookmyshow", "district")
+VALID_PORTALS = ("bookmyshow", "district", "cinepolis")
 
 PORTAL_META: dict[str, dict[str, str]] = {
     "bookmyshow": {
@@ -42,6 +42,13 @@ PORTAL_META: dict[str, dict[str, str]] = {
         "short_name": "District",
         "tagline": "Auto-sync movie bookings, multiplex screens & ₹ total paid from District receipts.",
         "sender_domains": "district.in, zomato.com",
+    },
+    "cinepolis": {
+        "id": "cinepolis",
+        "name": "Cinépolis India",
+        "short_name": "Cinépolis",
+        "tagline": "Auto-sync Cinépolis / Cinépolis India direct e-tickets, Audi screens & ₹ spend.",
+        "sender_domains": "cinepolis.com, cinepolisindia.com",
     },
 }
 
@@ -75,7 +82,130 @@ SAMPLE_BOOKING_RECEIPTS: dict[str, dict[str, str]] = {
             "Amount Paid: ₹960.00\n"
         ),
     },
+    "cinepolis": {
+        "portal": "cinepolis",
+        "subject": "Cinépolis India Booking Confirmation — Pushpa 2: The Rule",
+        "sender": "noreply@cinepolisindia.com",
+        "text": (
+            "Cinépolis E-Ticket Confirmed\n"
+            "Confirmation Number: CIN9948210\n"
+            "Movie: Pushpa 2: The Rule (Telugu) (UA 16+) - Dolby Atmos\n"
+            "Cinema: Cinépolis Lulu Mall, Kochi (Audi 2)\n"
+            "Show Date: 08 Dec 2026\n"
+            "Show Time: 08:15 PM\n"
+            "Seats: EXECUTIVE - G6, G7 (2 Tickets)\n"
+            "Grand Total: ₹680.00\n"
+        ),
+    },
 }
+
+# Strict allowlisted ticketing platform sender domains for automated Gmail scanning
+_ALLOWED_TICKETING_DOMAINS: tuple[tuple[str, str], ...] = (
+    ("bookmyshow.com", "bookmyshow"),
+    ("district.in", "district"),
+    ("cinepolisindia.com", "cinepolis"),
+    ("cinepolis.com", "cinepolis"),
+    ("zomato.com", "district"),  # Only accepted when District / movie cinema cues are also present
+)
+
+_PROMO_OR_NON_BOOKING_SUBJECT_RE = re.compile(
+    r"\b(?:offer|offers|discount|cashback|promo|flat\s+\d+|%\s*off|coming\s+soon|book\s+now|"
+    r"now\s+showing|tickets?\s+(?:are\s+)?live|advance\s+booking|trailer|teaser|rate\s+your|"
+    r"review\s+your|how\s+was|cancelled|canceled|cancellation|refund|otp|one[\s\-]time\s+password|"
+    r"verify\s+your|verification\s+code|login\s+alert|newsletter|exclusive\s+deal|win\s+free|"
+    r"contest|gift\s+card|voucher|food\s+order|order\s+delivered|table\s+booking|dining)\b",
+    re.IGNORECASE,
+)
+
+_PROMO_OR_NON_BOOKING_BODY_RE = re.compile(
+    r"\b(?:booking\s+(?:has\s+been\s+)?cancell?ed|ticket\s+cancell?ed|refund\s+(?:has\s+been\s+)?(?:initiated|processed)|"
+    r"one[\s\-]time\s+password|your\s+otp\s+is|table\s+reservation|restaurant\s+booking|your\s+food\s+order|"
+    r"delivery\s+partner|order\s+from\s+restaurant)\b",
+    re.IGNORECASE,
+)
+
+_NON_MOVIE_EVENT_RE = re.compile(
+    r"\b(?:stand[\s\-]?up\s+comedy|live\s+concert|music\s+festival|cricket\s+match|ipl\s+20\d{2}|"
+    r"football\s+match|stadium\s+gate|dining\s+reservation|table\s+for\s+\d+|amusement\s+park|water\s+park)\b",
+    re.IGNORECASE,
+)
+
+_CINEMA_CUE_RE = re.compile(
+    r"\b(?:movie|film|cinema|cinemas|multiplex|theatre|theater|screen\s*\d|audi\s*\d|imax|4dx|dolby|"
+    r"pvr|inox|cinepolis|cinépolis|amb\s+cinemas|prasads|sathyam|miraj|movietime|carnival|recliner|2d|3d)\b",
+    re.IGNORECASE,
+)
+
+_BOOKING_CONFIRMATION_RE = re.compile(
+    r"\b(?:booking\s+confirmed|tickets?\s+(?:are\s+)?confirmed|booking\s+is\s+confirmed|"
+    r"booking\s+confirmation|ticket\s+confirmation|booking\s+successful|order\s+confirmed|"
+    r"your\s+(?:e[\-\s]?ticket|m[\-\s]?ticket|movie\s+tickets?)|here\s+are\s+your\s+tickets|"
+    r"booking\s*id|order\s*id|confirmation\s*(?:id|no\.?|number|code)|booking\s*ref(?:erence)?|"
+    r"transaction\s*id)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_sender_domain(sender: str) -> str:
+    m = re.search(r"([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})", sender or "")
+    return m.group(2).lower() if m else ""
+
+
+def is_verified_ticketing_email(sender: str, subject: str, raw_text: str) -> tuple[bool, str]:
+    """Strictly verify an automated Gmail message is a real movie booking confirmation from BMS/District/Cinépolis."""
+    domain = _extract_sender_domain(sender)
+    matched_portal = ""
+    for allowed_dom, portal_id in _ALLOWED_TICKETING_DOMAINS:
+        if domain == allowed_dom or domain.endswith(f".{allowed_dom}"):
+            matched_portal = portal_id
+            break
+    if not matched_portal:
+        return False, f"Sender domain '{domain or 'unknown'}' is not BookMyShow, District, or Cinépolis."
+
+    subj = (subject or "").strip()
+    body = raw_text or ""
+    if "<html" in body.lower() or "<table" in body.lower() or "<div" in body.lower():
+        body = html_to_plain_text(body)
+    combined = f"{subj}\n{body}"
+
+    # Zomato sends millions of food delivery emails — accept zomato.com ONLY for District movie bookings!
+    if domain == "zomato.com" or domain.endswith(".zomato.com"):
+        if "district" not in combined.lower() or not _CINEMA_CUE_RE.search(combined):
+            return False, "Skipping non-District Zomato email (food/dining)."
+
+    if _PROMO_OR_NON_BOOKING_SUBJECT_RE.search(subj):
+        return False, "Skipping promotional, offer, OTP, or cancelled email."
+
+    if _PROMO_OR_NON_BOOKING_BODY_RE.search(body[:2500]):
+        return False, "Skipping cancelled, refund, OTP, or food-delivery email."
+
+    if _NON_MOVIE_EVENT_RE.search(combined) and not _CINEMA_CUE_RE.search(combined):
+        return False, "Skipping non-movie live event or dining booking."
+
+    if not _BOOKING_CONFIRMATION_RE.search(combined):
+        return False, "Email does not contain a confirmed ticket booking cue."
+
+    # Require at least one concrete screening/payment detail (prevents newsletters/ads slipping through)
+    has_screen_or_seat = bool(
+        re.search(
+            r"\b(?:seat|seats|row|audi\s*\d|screen\s*\d|recliner|balcony|executive|prime|gold\s+class|"
+            r"show\s*time|showtime|\d{1,2}:\d{2}\s*(?:am|pm))\b",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+    has_payment_or_id = bool(
+        re.search(
+            r"(?:booking\s*id|order\s*id|confirmation\s*(?:id|no\.?|number|code)|booking\s*ref|"
+            r"total\s*(?:amount\s*)?paid|amount\s*paid|grand\s*total|convenience\s*fee|ticket\s*price)",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+    if not (has_screen_or_seat or has_payment_or_id):
+        return False, "Email lacks concrete booking ID, seat, showtime, or payment confirmation details."
+
+    return True, matched_portal
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -171,18 +301,25 @@ def detect_portal(raw_text: str, subject: str = "", sender: str = "", portal_hin
     hint = (portal_hint or "auto").strip().lower()
     if hint in VALID_PORTALS:
         return hint
+    domain = _extract_sender_domain(sender)
+    for allowed_dom, portal_id in _ALLOWED_TICKETING_DOMAINS:
+        if domain == allowed_dom or domain.endswith(f".{allowed_dom}"):
+            return portal_id
     blob = f"{sender}\n{subject}\n{raw_text}".lower()
+    if any(k in blob for k in ("cinepolisindia", "cinepolis.com", "cinépolis e-ticket", "cinepolis booking")):
+        return "cinepolis"
     if any(k in blob for k in ("district.in", "district by zomato", "zomato district", "dist-", "on district")):
         return "district"
     if any(k in blob for k in ("bookmyshow", "bms", "in.bookmyshow")):
         return "bookmyshow"
+    if "cinepolis" in blob or "cinépolis" in blob:
+        return "cinepolis"
     return "bookmyshow"
 
 
 def _clean_movie_title(raw_title: str) -> str:
     t = re.sub(r"\s+", " ", raw_title).strip(" -|–—:\t\r\n")
-    # Remove trailing format/certificate/language tags common in BMS & District receipts
-    # e.g. "Ramayana (Hindi) (UA 13+) - IMAX 2D" -> "Ramayana"
+    # Remove trailing format/certificate/language tags common in BMS, District & Cinépolis receipts
     t = re.sub(
         r"\s*[-–|]\s*(?:IMAX\s*(?:2D|3D)?|4DX|ICE|DOLBY\s*ATMOS|SCREENX|2D|3D|HINDI|TELUGU|TAMIL|MALAYALAM|KANNADA|ENGLISH)\b.*$",
         "",
@@ -280,32 +417,42 @@ def parse_ticket_confirmation(
     portal_hint: str = "auto",
     subject: str = "",
     sender: str = "",
+    *,
+    strict_email_mode: bool = False,
 ) -> dict[str, Any]:
-    """Extract movie title, theatre/venue, date, time, seats, booking ID & price from a BMS or District receipt."""
+    """Extract movie title, theatre/venue, date, time, seats, booking ID & price from a BMS, District, or Cinépolis receipt."""
     body = raw_text or ""
     if "<html" in body.lower() or "<table" in body.lower() or "<div" in body.lower():
         body = html_to_plain_text(body)
     body = html_lib.unescape(body).replace("\r\n", "\n").strip()
     if len(body) < 8 and not subject.strip():
-        raise ValueError("Please paste a BookMyShow or District ticket confirmation message or upload a .eml file.")
+        raise ValueError("Please paste a BookMyShow, District, or Cinépolis ticket confirmation message or upload a .eml file.")
+
+    if strict_email_mode:
+        ok, reason = is_verified_ticketing_email(sender, subject, body)
+        if not ok:
+            raise ValueError(reason)
 
     portal = detect_portal(body, subject=subject, sender=sender, portal_hint=portal_hint)
     combined = f"{subject}\n{body}"
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
 
-    # 1. Booking / Order ID
+    # 1. Booking / Order / Confirmation ID (supports same-line AND next-line HTML table cells)
     booking_id = ""
     m_bid = re.search(
-        r"(?:Booking\s*ID|Order\s*ID|Ticket\s*ID|Confirmation\s*(?:ID|No\.?|#)|Ref(?:erence)?\s*(?:ID|No\.?))\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{3,28})",
+        r"(?:Booking\s*ID|Order\s*ID|Ticket\s*ID|Confirmation\s*(?:ID|No\.?|Number|Code|#)|Ref(?:erence)?\s*(?:ID|No\.?)|Transaction\s*ID)\s*[:#\-]?\s*\n?\s*([A-Z0-9][A-Z0-9\-]{4,28})",
         combined,
         flags=re.IGNORECASE,
     )
     if m_bid:
-        booking_id = m_bid.group(1).strip().upper()
+        cand = m_bid.group(1).strip().upper()
+        if any(ch.isdigit() for ch in cand) and cand not in ("CONFIRMED", "BOOKING", "TICKETS", "SCREEN", "AMOUNT"):
+            booking_id = cand
 
     # 2. Movie Title
     movie_title = ""
     m_title = re.search(
-        r"^(?:Movie|Film|Show|Title|Event)\s*[:\-]\s*(.+)$",
+        r"^(?:Movie|Film|Show|Title)\s*[:\-]\s*(.+)$",
         body,
         flags=re.IGNORECASE | re.MULTILINE,
     )
@@ -313,24 +460,54 @@ def parse_ticket_confirmation(
         movie_title = _clean_movie_title(m_title.group(1))
 
     if not movie_title:
-        # SMS pattern: "Your tickets for Kalki 2898 AD at PVR IMAX..." or "Confirmed for Ramayana at AMB Cinemas"
+        # Stacked HTML cell: "Movie" / "Film" on one line, title on next line
+        for idx, ln in enumerate(lines[:-1]):
+            if re.fullmatch(r"(?:Movie|Film|Movie\s*Name|Film\s*Name)\s*:?", ln, flags=re.IGNORECASE):
+                cand = _clean_movie_title(lines[idx + 1])
+                if 2 <= len(cand) <= 90:
+                    movie_title = cand
+                    break
+
+    if not movie_title:
+        # Real BMS / District / Cinépolis HTML card pattern: Title on line i, followed by "(UA 13+)" or "Telugu, 2D" on line i+1
+        for idx in range(len(lines) - 1):
+            nxt = lines[idx + 1]
+            if re.search(
+                r"^(?:\(?(?:U/A|UA|U|A)\s*\d*\+?\)?\s*[\|•,\-]?\s*)?(?:Hindi|Telugu|Tamil|Malayalam|Kannada|English|Marathi|Bengali|Punjabi)\b.*(?:2D|3D|IMAX|4DX|Dolby|Laser|ICE|ScreenX)?",
+                nxt,
+                flags=re.IGNORECASE,
+            ):
+                cand = _clean_movie_title(lines[idx])
+                if 2 <= len(cand) <= 85 and not re.search(
+                    r"^(?:booking|order|ticket|your|dear|hi|hello|thank|confirmed|venue|cinema|theatre|date|time|seats|total|amount|rs\.?|₹)",
+                    cand,
+                    flags=re.IGNORECASE,
+                ):
+                    movie_title = cand
+                    break
+
+    if not movie_title:
+        # SMS / subject pattern: "Your tickets for Kalki 2898 AD at PVR IMAX..." or "Confirmed for Ramayana at AMB Cinemas"
         m_sms = re.search(
-            r"(?:tickets?\s+for|booked\s+for|booking\s+confirmed\s+for|confirmed\s+for)\s+(.+?)\s+(?:at|on|in|@)\s+",
+            r"(?:tickets?\s+for|booked\s+for|booking\s+confirmed\s+for|confirmed\s+for)\s+(.+?)(?:\s+(?:at|on|in|@)\s+|\s*[\n!|—]|$)",
             combined,
             flags=re.IGNORECASE,
         )
         if m_sms:
-            movie_title = _clean_movie_title(m_sms.group(1))
+            cand = _clean_movie_title(m_sms.group(1))
+            if 2 <= len(cand) <= 85 and not re.search(r"\b(?:your|movie|show|now|bookmyshow|district|cinepolis)\b", cand, re.I):
+                movie_title = cand
 
     if not movie_title and subject:
-        # Email subject pattern: "Your BookMyShow Tickets are Confirmed! — Ramayana"
-        m_subj = re.search(r"[—\-:|]\s*([^—\-:|]{2,80})$", subject.strip())
-        if m_subj and not re.search(r"bookmyshow|district|zomato|confirmed|ticket", m_subj.group(1), re.I):
-            movie_title = _clean_movie_title(m_subj.group(1))
+        # Only extract from subject if subject explicitly confirms tickets/booking
+        if (not strict_email_mode) or re.search(r"\b(?:confirm|ticket|booking|e-ticket|m-ticket)\b", subject, re.I):
+            m_subj = re.search(r"[—\-:|]\s*([^—\-:|]{2,80})$", subject.strip())
+            if m_subj and not re.search(r"bookmyshow|district|zomato|cinepolis|cinépolis|confirmed|ticket|booking", m_subj.group(1), re.I):
+                movie_title = _clean_movie_title(m_subj.group(1))
 
-    if not movie_title:
+    if not movie_title or len(movie_title) < 2:
         raise ValueError(
-            "Could not detect a movie title in this confirmation. Include a line like 'Movie: <Title>' or paste the full BMS/District receipt."
+            "Could not detect a movie title in this confirmation. Include a line like 'Movie: <Title>' or paste the full BMS/District/Cinépolis receipt."
         )
 
     # 3. Theatre / Venue
@@ -345,7 +522,7 @@ def parse_ticket_confirmation(
 
     if not theatre:
         m_at = re.search(
-            r"\bat\s+((?:PVR|INOX|AMB|Cinepolis|Sathyam|AGS|SPI|Prasads|Miraj|Asian|Lulu|IMAX|Carnival|Mukta|Movietime|Mayajaal|Urvashi)[^.\n|]{2,90})",
+            r"\b(?:at\s+)?((?:PVR|INOX|AMB\s+Cinemas|Cin[eé]polis|Sathyam|AGS|SPI|Prasads|Miraj|Asian|AAA\s+Cinemas|Lulu|Carnival|Mukta|Movietime|Mayajaal|Urvashi)[^.\n|]{2,90})",
             body,
             flags=re.IGNORECASE,
         )
@@ -391,25 +568,31 @@ def parse_ticket_confirmation(
         if seat_tokens:
             ticket_count = max(1, min(20, len(seat_tokens)))
 
-    # 7. Total Amount Paid (Price)
+    # 7. Total Amount Paid (Price — supports same-line AND stacked label/value lines)
     money_spent = 0.0
     price_patterns = [
-        r"(?:Total\s*Amount\s*Paid|Grand\s*Total|Amount\s*Paid|Total\s*Paid|Total\s*Payable|Paid\s*Amount|Total)\s*[:\-]?\s*(?:Rs\.?|₹|INR)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)",
+        r"(?:Total\s*Amount\s*Paid|Grand\s*Total|Amount\s*Paid|Total\s*Paid|Total\s*Payable|Paid\s*Amount|Total\s*Amount)\s*[:\-]?\s*\n?\s*(?:Rs\.?|₹|INR)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)",
         r"(?:Rs\.?|₹|INR)\s*([0-9][0-9,]*(?:\.\d{1,2})?)",
     ]
     for pat in price_patterns:
         matches = re.findall(pat, body, flags=re.IGNORECASE)
         if matches:
-            # Prefer the largest / final total amount if multiple line items exist
             vals = []
             for m in matches:
                 try:
-                    vals.append(float(m.replace(",", "")))
+                    v = float(m.replace(",", ""))
+                    if 20.0 <= v <= 100000.0:
+                        vals.append(v)
                 except ValueError:
                     pass
             if vals:
                 money_spent = round(vals[-1], 2)
                 break
+
+    if strict_email_mode:
+        # Final sanity gate: real cinema tickets always carry at least one concrete booking detail
+        if not any([booking_id, theatre, seats, show_time, money_spent > 0]):
+            raise ValueError("Skipping email: no concrete booking ID, theatre, seat, showtime, or paid amount found.")
 
     return {
         "portal": portal,
@@ -457,7 +640,7 @@ def get_user_portal_state(user_id: int, base_url: str = "") -> dict[str, Any]:
             for r in conn.execute(
                 """
                 SELECT * FROM ticket_sync_events
-                WHERE user_id = ?
+                WHERE user_id = ? AND source_channel != 'dismissed'
                 ORDER BY created_at DESC, id DESC
                 LIMIT 20
                 """,
@@ -486,7 +669,8 @@ def get_user_portal_state(user_id: int, base_url: str = "") -> dict[str, Any]:
 
     bms_url = portals["bookmyshow"]["webhook_url"]
     dist_url = portals["district"]["webhook_url"]
-    gmail_script = generate_gmail_apps_script(bms_url, dist_url)
+    cinepolis_url = portals["cinepolis"]["webhook_url"]
+    gmail_script = generate_gmail_apps_script(bms_url, dist_url, cinepolis_url)
 
     connected_list = [p for p, info in portals.items() if info["connected"]]
     from .gmail_oauth import get_gmail_connection_status
@@ -602,13 +786,15 @@ def ingest_ticket_booking(
     sender: str = "",
     source_channel: str = "receipt_paste",
     require_connected: bool = False,
+    strict_email_mode: bool = False,
 ) -> dict[str, Any]:
-    """Parse a BookMyShow/District booking confirmation and auto-log it into the user's ledger."""
+    """Parse a BookMyShow/District/Cinépolis booking confirmation and auto-log it into the user's ledger."""
     parsed = parse_ticket_confirmation(
         raw_text=raw_text,
         portal_hint=portal_hint,
         subject=subject,
         sender=sender,
+        strict_email_mode=strict_email_mode,
     )
     portal = parsed["portal"]
 
@@ -624,7 +810,10 @@ def ingest_ticket_booking(
                 f"{PORTAL_META[portal]['name']} auto-sync is currently disconnected for this account."
             )
 
-        # Deduplicate by booking_id if present
+        # Deduplicate by booking_id if present, else fallback to same portal + title + date + time + amount.
+        # If a user previously removed/dismissed a synced ticket, Gmail auto-sync skips it permanently
+        # so unwanted movies never reappear; manual paste/EML upload clears the tombstone and re-imports.
+        dup = None
         if parsed["booking_id"]:
             dup = conn.execute(
                 """
@@ -634,13 +823,36 @@ def ingest_ticket_booking(
                 """,
                 (user_id, portal, parsed["booking_id"]),
             ).fetchone()
-            if dup:
+        else:
+            dup = conn.execute(
+                """
+                SELECT * FROM ticket_sync_events
+                WHERE user_id = ? AND portal = ?
+                  AND LOWER(movie_title) = LOWER(?)
+                  AND show_date = ? AND show_time = ? AND ABS(money_spent - ?) < 0.01
+                LIMIT 1
+                """,
+                (user_id, portal, parsed["movie_title"], parsed["show_date"], parsed["show_time"], parsed["money_spent"]),
+            ).fetchone()
+
+        if dup:
+            if dup["source_channel"] == "dismissed" and source_channel != "gmail_oauth":
+                conn.execute("DELETE FROM ticket_sync_events WHERE id = ? AND user_id = ?", (dup["id"], user_id))
+            else:
+                msg = (
+                    f"Booking {parsed['booking_id']} from {PORTAL_META[portal]['name']} was already synced."
+                    if parsed["booking_id"]
+                    else f"Booking for '{parsed['movie_title']}' on {parsed['show_date']} was already synced."
+                )
+                if dup["source_channel"] == "dismissed":
+                    msg = f"Skipped '{parsed['movie_title']}' (previously removed by user)."
                 return {
                     "duplicate": True,
+                    "dismissed": dup["source_channel"] == "dismissed",
                     "event": dict(dup),
                     "movie_id": dup["movie_id"],
                     "parsed": parsed,
-                    "message": f"Booking {parsed['booking_id']} from {PORTAL_META[portal]['name']} was already synced.",
+                    "message": msg,
                 }
 
         theatre = parsed["theatre_location"]
@@ -814,24 +1026,102 @@ def lookup_user_by_sync_token(sync_token: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def generate_gmail_apps_script(bms_webhook_url: str, district_webhook_url: str) -> str:
-    return f"""// CineWrapped Auto-Sync for BookMyShow & District (Google Apps Script)
+def delete_ticket_sync_event(user_id: int, event_id: int) -> bool:
+    """Dismiss a synced ticket event (preventing Gmail re-import) and undo its matching auto-logged visit/log cleanly."""
+    with db_session() as conn:
+        ev = conn.execute(
+            "SELECT * FROM ticket_sync_events WHERE id = ? AND user_id = ? AND source_channel != 'dismissed'",
+            (event_id, user_id),
+        ).fetchone()
+        if not ev:
+            return False
+
+        mid = ev["movie_id"]
+        portal = ev["portal"]
+        show_date = ev["show_date"] or ""
+        conn.execute(
+            "UPDATE ticket_sync_events SET source_channel = 'dismissed' WHERE id = ? AND user_id = ?",
+            (event_id, user_id),
+        )
+
+        if mid:
+            # Remove one matching visit logged by this ticketing platform
+            visit = conn.execute(
+                """
+                SELECT id FROM movie_visits
+                WHERE user_id = ? AND movie_id = ? AND booking_platform = ?
+                  AND (? = '' OR watched_date = ?)
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (user_id, mid, portal, show_date, show_date),
+            ).fetchone()
+            if visit:
+                conn.execute("DELETE FROM movie_visits WHERE id = ? AND user_id = ?", (visit["id"], user_id))
+
+            remaining = conn.execute(
+                "SELECT watched_date, money_spent, currency, theatre_location FROM movie_visits WHERE user_id = ? AND movie_id = ? ORDER BY id ASC",
+                (user_id, mid),
+            ).fetchall()
+            if remaining:
+                total_sp = round(sum(float(r["money_spent"] or 0.0) for r in remaining), 2)
+                last_v = remaining[-1]
+                conn.execute(
+                    """
+                    UPDATE user_movie_logs
+                    SET money_spent = ?, theatre_location = ?, watched_date = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE user_id = ? AND movie_id = ?
+                    """,
+                    (
+                        total_sp if total_sp > 0 else None,
+                        last_v["theatre_location"] or "",
+                        last_v["watched_date"] or "",
+                        user_id,
+                        mid,
+                    ),
+                )
+            else:
+                # If user never rated or liked this movie manually, remove the auto-created log completely
+                log_row = conn.execute(
+                    "SELECT rating, liked FROM user_movie_logs WHERE user_id = ? AND movie_id = ?",
+                    (user_id, mid),
+                ).fetchone()
+                if log_row and log_row["rating"] is None and not int(log_row["liked"] or 0):
+                    conn.execute("DELETE FROM user_movie_logs WHERE user_id = ? AND movie_id = ?", (user_id, mid))
+                elif log_row:
+                    conn.execute(
+                        "UPDATE user_movie_logs SET money_spent = NULL, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND movie_id = ?",
+                        (user_id, mid),
+                    )
+    return True
+
+
+def generate_gmail_apps_script(
+    bms_webhook_url: str,
+    district_webhook_url: str,
+    cinepolis_webhook_url: str = "",
+) -> str:
+    cp_url = cinepolis_webhook_url or bms_webhook_url
+    return f"""// CineWrapped Auto-Sync for BookMyShow, District & Cinépolis India (Google Apps Script)
 // 1. Open https://script.google.com -> New Project -> paste this script.
-// 2. Add a Time-driven Trigger (every 5 or 10 minutes) for syncCineWrappedTickets().
+// 2. Add a Time-driven Trigger (every 10 or 15 minutes) for syncCineWrappedTickets().
 const BMS_WEBHOOK = "{bms_webhook_url}";
 const DISTRICT_WEBHOOK = "{district_webhook_url}";
+const CINEPOLIS_WEBHOOK = "{cp_url}";
 
 function syncCineWrappedTickets() {{
   const label = GmailApp.getUserLabelByName("CineWrapped-Synced")
     || GmailApp.createLabel("CineWrapped-Synced");
-  const query = '(from:bookmyshow.com OR from:district.in OR from:zomato.com) (ticket OR booking OR confirmed) -label:CineWrapped-Synced newer_than:30d';
-  const threads = GmailApp.search(query, 0, 15);
+  const query = '(from:bookmyshow.com OR from:district.in OR from:cinepolis.com OR from:cinepolisindia.com) ("Booking Confirmed" OR "Booking ID" OR "Order ID" OR "Confirmation Number" OR "E-Ticket") -subject:(offer OR discount OR cashback OR promo OR cancelled OR refund OR otp) -label:CineWrapped-Synced newer_than:60d';
+  const threads = GmailApp.search(query, 0, 20);
   threads.forEach((thread) => {{
     thread.getMessages().forEach((msg) => {{
       const sender = msg.getFrom() || "";
       const subject = msg.getSubject() || "";
-      const isDistrict = /district\\.in|district by zomato|zomato/i.test(sender + " " + subject);
-      const url = isDistrict ? DISTRICT_WEBHOOK : BMS_WEBHOOK;
+      const low = (sender + " " + subject).toLowerCase();
+      const url = /cinepolis/.test(low)
+        ? CINEPOLIS_WEBHOOK
+        : (/district\\.in|district by zomato/.test(low) ? DISTRICT_WEBHOOK : BMS_WEBHOOK);
       UrlFetchApp.fetch(url, {{
         method: "post",
         contentType: "application/json",
@@ -847,3 +1137,4 @@ function syncCineWrappedTickets() {{
     thread.addLabel(label);
   }});
 }}"""
+

@@ -218,21 +218,4 @@ COUNTRY_CATALOG: dict[str, str] = {
     "IR": "Iran",
 }
 
-POPULAR_THEATRES: list[str] = [
-    "AMB Cinemas — Hyderabad",
-    "Prasads Multiplex PCX — Hyderabad",
-    "AAA Cinemas — Hyderabad",
-    "PVR IMAX Phoenix Palladium — Mumbai",
-    "PVR ICON Versova — Mumbai",
-    "Sathyam Cinemas (SPI) — Chennai",
-    "PVR VR Mall — Chennai",
-    "PVR IMAX Forum Mall — Bengaluru",
-    "INOX Mantri Square — Bengaluru",
-    "Cinepolis Lulu Mall — Kochi",
-    "PVR Director's Cut Ambience — Delhi NCR",
-    "INOX South City — Kolkata",
-    "PVR Pavillion — Pune",
-    "AMC Lincoln Square IMAX — New York",
-    "BFI IMAX — London",
-    "Home / Streaming (OTT)",
-]
+from .theatres import POPULAR_THEATRES  # noqa: E402, F401

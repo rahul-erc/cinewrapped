@@ -19,9 +19,9 @@
  *   - Zero-dependency Canvas 2D HD (1080×1920) & 4K (2160×3840) PNG exporter
  */
 
-import { api } from "./api.js";
-import { openAuthModal, openMovieModal, renderCinemaLoader, showToast } from "./components.js";
-import { buildDynamicYearsList, esc, formatMoney, state } from "./state.js";
+import { api } from "./api.js?v=13";
+import { openAuthModal, openMovieModal, renderCinemaLoader, showToast } from "./components.js?v=13";
+import { buildDynamicYearsList, esc, formatMoney, state } from "./state.js?v=13";
 
 const CARD_DEFS = [
   { id: "movie-count", label: "Movies", short: "01 · Count" },
@@ -1010,16 +1010,22 @@ export async function renderWrappedView(mainEl, { onNavigate } = {}) {
   const headerHTML = `
     <div class="cw-page-head">
       <div>
-        <p class="section-eyebrow" style="color:var(--star-gold);">Official 35mm Annual Archive · Triggers Dec 10</p>
+        <p class="section-eyebrow" style="color:var(--star-gold);">Official 35mm Annual Archive · Exclusive Dec 10 – Dec 31</p>
         <h1 class="page-title">Cinema Wrapped ${selectedYear}</h1>
       </div>
       <div class="cw-toolbar">
-        <label class="year-select-wrap" for="wrapped-year-select">
-          <span class="year-select-lbl">Year</span>
-          <select class="select year-select" id="wrapped-year-select" aria-label="Select Cinema Wrapped year">
-            ${yearOptionsHTML}
-          </select>
-        </label>
+        ${
+          avail.is_season_active
+            ? `
+          <label class="year-select-wrap" for="wrapped-year-select">
+            <span class="year-select-lbl">Year</span>
+            <select class="select year-select" id="wrapped-year-select" aria-label="Select Cinema Wrapped year">
+              ${yearOptionsHTML}
+            </select>
+          </label>
+        `
+            : ""
+        }
         ${
           w && w.has_data
             ? `
@@ -1034,64 +1040,45 @@ export async function renderWrappedView(mainEl, { onNavigate } = {}) {
     </div>
   `;
 
-  // Locked / Countdown Gate (strictly enforces Dec 10 official trigger unless user opts into preview)
+  // Exclusive Dec 10–Dec 31 Gate (hidden from nav Jan 1–Dec 9; direct hash visit shows seasonal closed notice)
   if (!w) {
-    const isCountdown = avail.status === "countdown";
     const isFuture = avail.status === "future";
     const cd = getCountdownParts(selectedYear);
     mainEl.innerHTML = `
       <div class="container">
         ${headerHTML}
-        <section class="cw-gate-card ${isCountdown ? "is-countdown" : ""}" id="wrapped-lock-gate">
+        <section class="cw-gate-card" id="wrapped-lock-gate">
           ${sprocketsHTML(16)}
           <div class="cw-gate-inner">
             <span class="cw-gold-pill">${
-              isCountdown
-                ? `DECEMBER TEASER · OPENS DEC 10, ${selectedYear}`
-                : isFuture
-                  ? `UPCOMING ARCHIVE · DEC 10, ${selectedYear}`
-                  : `LOCKED UNTIL DECEMBER 10, ${selectedYear}`
+              isFuture
+                ? `UPCOMING ARCHIVE · DEC 10 – DEC 31, ${selectedYear}`
+                : `SEASONAL EXCLUSIVE · OPENS DEC 10 – DEC 31`
             }</span>
             <h2 class="cw-gate-title">
               ${
-                isCountdown
-                  ? `${selectedYear} Cinema Wrapped Drops Soon`
-                  : isFuture
-                    ? `Keep Watching Through ${selectedYear}`
-                    : `${selectedYear} Wrapped Is Brewing`
+                isFuture
+                  ? `Keep Watching Through ${selectedYear}`
+                  : `Cinema Wrapped Returns December 10`
               }
             </h2>
             <p class="cw-gate-desc">
-              ${esc(avail.message)} Every year, the teaser section opens after <strong>December 4</strong> and your full 7-card review officially triggers on <strong>December 10</strong> — dynamically counting movies, spend, theatre visits, rewatches, top-rated &amp; most-watched films, and your first &amp; last movie of the year.
+              ${esc(avail.message)} Every year, Cinema Wrapped activates automatically on <strong>December 10</strong> and stays live through <strong>December 31</strong> — calculating your movies watched, ticket spend, theatre visits, rewatches, top-rated &amp; most-watched films, and your first &amp; last movie of the year.
             </p>
-            ${
-              !isFuture
-                ? `
-              <div class="cw-countdown-grid" id="cw-countdown-grid" aria-label="Countdown to December 10">
-                <div class="cw-cd-box"><span class="cw-cd-val" id="cd-days">${cd.days}</span><span class="cw-cd-lbl">DAYS</span></div>
-                <div class="cw-cd-box"><span class="cw-cd-val" id="cd-hours">${cd.hours}</span><span class="cw-cd-lbl">HOURS</span></div>
-                <div class="cw-cd-box"><span class="cw-cd-val" id="cd-mins">${cd.mins}</span><span class="cw-cd-lbl">MINS</span></div>
-                <div class="cw-cd-box"><span class="cw-cd-val" id="cd-secs">${cd.secs}</span><span class="cw-cd-lbl">SECS</span></div>
-              </div>
-            `
-                : ""
-            }
+            <div class="cw-countdown-grid" id="cw-countdown-grid" aria-label="Countdown to December 10">
+              <div class="cw-cd-box"><span class="cw-cd-val" id="cd-days">${cd.days}</span><span class="cw-cd-lbl">DAYS</span></div>
+              <div class="cw-cd-box"><span class="cw-cd-val" id="cd-hours">${cd.hours}</span><span class="cw-cd-lbl">HOURS</span></div>
+              <div class="cw-cd-box"><span class="cw-cd-val" id="cd-mins">${cd.mins}</span><span class="cw-cd-lbl">MINS</span></div>
+              <div class="cw-cd-box"><span class="cw-cd-val" id="cd-secs">${cd.secs}</span><span class="cw-cd-lbl">SECS</span></div>
+            </div>
             <div class="cw-gate-actions">
+              <button type="button" class="btn btn-primary" id="cw-back-movies-btn">← Back to Movies</button>
               ${
-                !isFuture
-                  ? `<button type="button" class="btn btn-primary" id="wrapped-preview-btn">Preview ${selectedYear} Wrapped (Early Access)</button>`
+                avail.is_season_active && isFuture
+                  ? `<button type="button" class="btn btn-secondary" data-jump-wrapped-year="${curYr}">Open ${curYr} Wrapped</button>`
                   : ""
               }
-              <button type="button" class="btn btn-secondary" data-jump-wrapped-year="${curYr - 1}">View ${curYr - 1} Archive</button>
-              <button type="button" class="btn btn-ghost" data-jump-wrapped-year="${curYr - 2}">View ${curYr - 2} Archive</button>
             </div>
-            <p class="field-hint" style="margin-top:10px;">
-              ${
-                isFuture
-                  ? "Future years become available for review starting December 10 of that year."
-                  : "Early Access Preview lets you test your dynamic 7-card templates right now — official auto-unlock still fires on Dec 10."
-              }
-            </p>
           </div>
           ${sprocketsHTML(16)}
         </section>
@@ -1099,23 +1086,19 @@ export async function renderWrappedView(mainEl, { onNavigate } = {}) {
     `;
 
     bindCommonWrappedEvents(mainEl, { onNavigate });
-    mainEl.querySelector("#wrapped-preview-btn")?.addEventListener("click", () => {
-      state.wrappedPreview = true;
-      state.wrappedCardIndex = 0;
-      renderWrappedView(mainEl, { onNavigate });
+    mainEl.querySelector("#cw-back-movies-btn")?.addEventListener("click", () => {
+      if (typeof onNavigate === "function") onNavigate("movies");
     });
 
-    if (!isFuture) {
-      _countdownTimer = setInterval(() => {
-        const p = getCountdownParts(selectedYear);
-        const dEl = document.getElementById("cd-days");
-        if (!dEl) return stopWrappedTimers();
-        dEl.textContent = p.days;
-        document.getElementById("cd-hours").textContent = p.hours;
-        document.getElementById("cd-mins").textContent = p.mins;
-        document.getElementById("cd-secs").textContent = p.secs;
-      }, 1000);
-    }
+    _countdownTimer = setInterval(() => {
+      const p = getCountdownParts(selectedYear);
+      const dEl = document.getElementById("cd-days");
+      if (!dEl) return stopWrappedTimers();
+      dEl.textContent = p.days;
+      document.getElementById("cd-hours").textContent = p.hours;
+      document.getElementById("cd-mins").textContent = p.mins;
+      document.getElementById("cd-secs").textContent = p.secs;
+    }, 1000);
     return;
   }
 

@@ -35,11 +35,17 @@ GMAIL_SCOPES = (
     "https://www.googleapis.com/auth/userinfo.email"
 )
 
-# Gmail search query matching BookMyShow & District by Zomato booking confirmation emails
+# Strict Gmail search query: ONLY official BookMyShow, District & Cinépolis / Cinépolis India
+# booking confirmation emails — explicitly excluding offers, promos, ads, OTPs, and cancellations.
 GMAIL_TICKET_QUERY = (
-    '(from:bookmyshow OR from:district.in OR from:zomato OR "BookMyShow" OR "District by Zomato") '
-    '("Booking Confirmed" OR "Booking ID" OR "Ticket" OR "Showtime" OR "Screen" OR "Total Paid") '
-    "newer_than:120d"
+    "(from:bookmyshow.com OR from:district.in OR from:cinepolis.com OR from:cinepolisindia.com "
+    'OR (from:zomato.com ("District" OR "Movie Ticket" OR "Cinema"))) '
+    '("Booking Confirmed" OR "Tickets Confirmed" OR "Ticket Confirmed" OR "Your tickets" '
+    'OR "Booking ID" OR "Order ID" OR "Confirmation Number" OR "Confirmation ID" '
+    'OR "Booking Reference" OR "E-Ticket" OR "M-Ticket") '
+    '-subject:(offer OR offers OR discount OR cashback OR promo OR "coming soon" OR "book now" '
+    'OR "now showing" OR trailer OR "rate your" OR review OR cancelled OR canceled OR refund OR otp OR "verify your") '
+    "newer_than:365d"
 )
 
 AUTO_SYNC_COOLDOWN_SECONDS = 15 * 60  # Auto-sync silently at most once every 15 minutes on app load
@@ -397,9 +403,9 @@ def save_gmail_connection(
                 (user_id, gmail_email, enc_access, enc_refresh, expires_at, scope),
             )
 
-    # Auto-enable both BookMyShow & District portals with the connected Gmail address
+    # Auto-enable BookMyShow, District & Cinépolis portals with the connected Gmail address
     # so zero extra manual toggles are needed after 1-click Gmail connect.
-    for portal in ("bookmyshow", "district"):
+    for portal in ("bookmyshow", "district", "cinepolis"):
         update_user_portal_connection(
             user_id=user_id,
             portal=portal,
@@ -473,11 +479,11 @@ def _get_valid_access_token(user_id: int) -> tuple[str, str]:
 def sync_gmail_tickets_for_user(
     user_id: int,
     *,
-    max_results: int = 20,
+    max_results: int = 40,
     auto_only: bool = False,
     _messages_fetcher: Any = None,
 ) -> dict[str, Any]:
-    """Scan a user's Gmail for BookMyShow & District ticket confirmations and auto-log them."""
+    """Scan a user's Gmail strictly for confirmed BookMyShow, District & Cinépolis ticket receipts."""
     if not is_gmail_oauth_configured() and _messages_fetcher is None:
         return {"ok": False, "skipped": True, "imported": 0, "reason": "not_configured"}
 
@@ -495,7 +501,7 @@ def sync_gmail_tickets_for_user(
             auth_headers = {"Authorization": f"Bearer {access_token}"}
             list_url = (
                 f"{GMAIL_API_BASE}/messages?"
-                + urllib.parse.urlencode({"q": GMAIL_TICKET_QUERY, "maxResults": min(40, max(1, max_results))})
+                + urllib.parse.urlencode({"q": GMAIL_TICKET_QUERY, "maxResults": min(50, max(1, max_results))})
             )
             listing = _http_json(list_url, headers=auth_headers)
             msg_stubs = listing.get("messages") or []
@@ -521,6 +527,7 @@ def sync_gmail_tickets_for_user(
     checked = 0
     imported = 0
     skipped_duplicates = 0
+    skipped_non_tickets = 0
     synced_titles: list[str] = []
 
     for msg in messages:
@@ -537,6 +544,7 @@ def sync_gmail_tickets_for_user(
                 sender=msg.get("sender") or "",
                 source_channel="gmail_oauth",
                 require_connected=False,
+                strict_email_mode=True,
             )
             if res.get("duplicate"):
                 skipped_duplicates += 1
@@ -546,7 +554,8 @@ def sync_gmail_tickets_for_user(
                 if title:
                     synced_titles.append(title)
         except Exception:
-            # Non-booking promotional emails matching broad keywords are safely skipped
+            # Promotional, offer, OTP, food delivery, or cancelled emails are strictly skipped
+            skipped_non_tickets += 1
             continue
 
     with db_session() as conn:
@@ -565,13 +574,14 @@ def sync_gmail_tickets_for_user(
         "checked": checked,
         "imported": imported,
         "skipped_duplicates": skipped_duplicates,
+        "skipped_non_tickets": skipped_non_tickets,
         "synced_titles": synced_titles,
         "last_synced_at": now_iso,
     }
 
 
 def sync_all_connected_gmail_users(max_users: int = 50) -> dict[str, Any]:
-    """Background cron helper: sync new BookMyShow & District emails for all Gmail-connected users."""
+    """Background cron helper: sync new BookMyShow, District & Cinépolis emails for all Gmail-connected users."""
     if not is_gmail_oauth_configured():
         return {"enabled": False, "users_synced": 0, "tickets_imported": 0}
     with db_session() as conn:
@@ -582,8 +592,9 @@ def sync_all_connected_gmail_users(max_users: int = 50) -> dict[str, Any]:
     users_synced = 0
     tickets_imported = 0
     for r in rows:
-        res = sync_gmail_tickets_for_user(int(r["user_id"]), max_results=15, auto_only=False)
+        res = sync_gmail_tickets_for_user(int(r["user_id"]), max_results=25, auto_only=False)
         if res.get("ok"):
             users_synced += 1
             tickets_imported += int(res.get("imported") or 0)
     return {"enabled": True, "users_synced": users_synced, "tickets_imported": tickets_imported}
+

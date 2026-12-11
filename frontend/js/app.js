@@ -8,9 +8,10 @@
  * - Clean 4-Tab Navigation (Movies, Watchlist + Letterboxd CSV Import, Diary & Spend, Lists)
  */
 
-import { api, setSessionExpiredCallback } from "./api.js";
+import { api, setSessionExpiredCallback } from "./api.js?v=13";
 import {
   ICONS,
+  attachTheatreAutocomplete,
   closeAllModals,
   isAnyModalOpen,
   movieCardHTML,
@@ -29,8 +30,8 @@ import {
   showToast,
   syncActorDatalist,
   syncTheatreDatalist,
-} from "./components.js";
-import { initPosterLoader } from "./posterLoader.js";
+} from "./components.js?v=13";
+import { initPosterLoader } from "./posterLoader.js?v=13";
 import {
   esc,
   formatMoney,
@@ -39,8 +40,8 @@ import {
   renderYearSelectOptions,
   state,
   userInitials,
-} from "./state.js";
-import { renderWrappedView, stopWrappedTimers } from "./wrapped.js";
+} from "./state.js?v=13";
+import { renderWrappedView, stopWrappedTimers } from "./wrapped.js?v=13";
 
 const mainEl = document.getElementById("app-main");
 let _carouselInterval = null;
@@ -893,6 +894,14 @@ document.addEventListener("click", (e) => {
    Header & Profile Dropdown Controls
    -------------------------------------------------------------------------- */
 
+function isWrappedWindowActive() {
+  const ws = state.wrappedStatus || state.stats?.wrapped_status;
+  if (ws && typeof ws.is_visible === "boolean") return ws.is_visible;
+  if (ws && typeof ws.is_season_active === "boolean") return ws.is_season_active;
+  const now = new Date();
+  return now.getMonth() === 11 && now.getDate() >= 10 && now.getDate() <= 31;
+}
+
 function updateHeader() {
   const activeNav = state.route === "list-detail" ? "lists" : state.route;
   document.querySelectorAll(".nav-btn, .mobile-nav-btn").forEach((btn) => {
@@ -906,16 +915,16 @@ function updateHeader() {
     wlCountEl.hidden = !state.user || count === 0;
   }
 
+  const wrappedActive = isWrappedWindowActive();
+  document.querySelectorAll('[data-nav="wrapped"]').forEach((btn) => {
+    btn.hidden = !wrappedActive;
+  });
+
   const wrPill = document.getElementById("nav-wrapped-pill");
   if (wrPill) {
-    const ws = state.wrappedStatus || state.stats?.wrapped_status;
-    if (ws?.status === "unlocked" && ws.is_teaser_active) {
+    if (wrappedActive) {
       wrPill.textContent = "LIVE";
       wrPill.className = "nav-wrapped-pill is-live";
-      wrPill.hidden = false;
-    } else if (ws?.status === "countdown") {
-      wrPill.textContent = "DEC 10";
-      wrPill.className = "nav-wrapped-pill is-soon";
       wrPill.hidden = false;
     } else {
       wrPill.hidden = true;
@@ -1106,11 +1115,11 @@ async function handleQuickAction(action, movieId, movieObj) {
    VIEW 1: Movies Opening Screen (Clean Poster-First Layout)
    -------------------------------------------------------------------------- */
 
-async function renderMoviesView() {
+async function renderMoviesView(prefetchedGridData = null) {
   stopCarouselAutoScroll();
   if (!state.carousel.new_releases.length && !state.carousel.upcoming.length) {
     try {
-      const homeData = await api.getHome(state.dashboardYear);
+      const homeData = await api.getHome(state.dashboardYear, !state.stats);
       state.carousel.new_releases = homeData.new_releases || [];
       state.carousel.upcoming = homeData.upcoming || [];
       if (homeData.stats) state.stats = homeData.stats;
@@ -1305,42 +1314,25 @@ async function renderMoviesView() {
       `
       : "";
 
-  // December Cinema Wrapped Banner — automatically appears every year after Dec 4th!
+  // Annual Cinema Wrapped Banner — exclusively visible Dec 10 through Dec 31 every year (hidden Jan 1 – Dec 9)
   const ws = state.wrappedStatus || state.stats?.wrapped_status;
-  const wrappedPromoHTML =
-    ws && ws.is_teaser_active
-      ? `
-        <section class="home-wrapped-banner ${ws.status === "unlocked" ? "is-live" : "is-countdown"}" id="home-wrapped-banner">
+  const wrappedYr = ws?.year || new Date().getFullYear();
+  const wrappedPromoHTML = isWrappedWindowActive()
+    ? `
+        <section class="home-wrapped-banner is-live" id="home-wrapped-banner">
           <div class="home-wrapped-left">
-            <span class="home-wrapped-badge">${
-              ws.status === "unlocked"
-                ? `LIVE NOW · DEC ${ws.year}`
-                : `DECEMBER TEASER · TRIGGERS DEC 10 (${ws.days_until_unlock}D LEFT)`
-            }</span>
-            <h3 class="home-wrapped-title">
-              ${
-                ws.status === "unlocked"
-                  ? `Your ${ws.year} Cinema Wrapped Is Ready!`
-                  : `Your ${ws.year} Cinema Wrapped Drops Dec 10`
-              }
-            </h3>
+            <span class="home-wrapped-badge">LIVE NOW · DEC 10 – DEC 31, ${wrappedYr}</span>
+            <h3 class="home-wrapped-title">Your ${wrappedYr} Cinema Wrapped Is Live!</h3>
             <p class="home-wrapped-sub">
-              7 official 35mm archival story cards calculating your movies, ticket spend, theatre visits, rewatches, top-rated &amp; most-watched films, plus first &amp; last movie of ${ws.year}.
+              7 official 35mm archival story cards calculating your movies, ticket spend, theatre visits, rewatches, top-rated &amp; most-watched films, plus first &amp; last movie of ${wrappedYr}.
             </p>
           </div>
           <div class="home-wrapped-actions">
-            ${
-              ws.status === "unlocked"
-                ? `<button type="button" class="btn btn-primary btn-sm" id="home-open-wrapped-live">Open ${ws.year} Wrapped →</button>`
-                : `
-                  <button type="button" class="btn btn-primary btn-sm" id="home-preview-wrapped-btn">Preview ${ws.year} Wrapped</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="home-open-wrapped-hub">Countdown &amp; Archive</button>
-                `
-            }
+            <button type="button" class="btn btn-primary btn-sm" id="home-open-wrapped-live">Open ${wrappedYr} Wrapped →</button>
           </div>
         </section>
       `
-      : "";
+    : "";
 
   const stats = state.stats;
   const topStripHTML =
@@ -1548,22 +1540,26 @@ async function renderMoviesView() {
   mainEl.querySelector("#inline-open-search-btn")?.addEventListener("click", openSearchOverlay);
   mainEl.querySelector("#inline-add-movie-btn")?.addEventListener("click", () => openCustomMovieModal());
 
-  await fetchMoviesGrid();
+  await fetchMoviesGrid(prefetchedGridData);
 }
 
-async function fetchMoviesGrid() {
+async function fetchMoviesGrid(prefetchedData = null) {
   const region = document.getElementById("movies-grid-region");
   if (!region) return;
   const f = state.filters;
-  region.innerHTML = renderCinemaLoader();
+  if (!prefetchedData) {
+    region.innerHTML = renderCinemaLoader();
+  }
 
   try {
-    const data = await api.searchMovies({
-      industry: f.industry,
-      sort: "popularity",
-      page: f.page,
-      limit: 36,
-    });
+    const data =
+      prefetchedData ||
+      (await api.searchMovies({
+        industry: f.industry,
+        sort: "popularity",
+        page: f.page,
+        limit: 36,
+      }));
     const movies = data.results || [];
     const lookup = new Map(movies.map((m) => [m.id, m]));
 
@@ -1927,8 +1923,14 @@ async function renderDiary() {
                       ? " · BMS"
                       : s.booking_platform === "district"
                         ? " · District"
-                        : "";
+                        : s.booking_platform === "cinepolis"
+                          ? " · Cinépolis"
+                          : "";
                   const tixSub = `${s.screen_format || "2D"}${s.ticket_count > 1 ? ` · ${s.ticket_count} tix` : ""}${platTag}`;
+                  const removeTitle =
+                    s.watch_count > 1 && s.visit_id
+                      ? `Remove visit #${s.visit_number} of ${m.title}`
+                      : `Remove ${m.title} from Diary & Watched list`;
                   return `
                     <tr data-open-movie="${m.id}">
                       <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--ink-secondary);white-space:nowrap;">
@@ -1955,9 +1957,23 @@ async function renderDiary() {
                         ${s.money_spent !== null && s.money_spent !== undefined ? esc(formatMoney(s.money_spent, s.currency)) : "—"}
                       </td>
                       <td style="text-align:right;white-space:nowrap;">
-                        <button type="button" class="btn btn-ghost btn-sm diary-rewatch-btn" data-open-rewatch="${m.id}" title="Log another screening / rewatch for ${esc(m.title)}">
-                          ↻ +Rewatch
-                        </button>
+                        <div class="diary-row-actions">
+                          <button type="button" class="btn btn-ghost btn-sm diary-rewatch-btn" data-open-rewatch="${m.id}" title="Log another screening / rewatch for ${esc(m.title)}">
+                            ↻ +Rewatch
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm diary-remove-btn"
+                            data-remove-diary-movie="${m.id}"
+                            data-remove-diary-visit="${s.visit_id || ""}"
+                            data-remove-diary-watches="${s.watch_count || 1}"
+                            data-remove-diary-title="${esc(m.title)}"
+                            title="${esc(removeTitle)}"
+                            aria-label="${esc(removeTitle)}"
+                          >
+                            ✕ Remove
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   `;
@@ -2000,6 +2016,39 @@ async function renderDiary() {
           openMovieModal(Number(btn.dataset.openRewatch), { openRewatch: true });
         });
       });
+      target.querySelectorAll("[data-remove-diary-movie]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const movieId = Number(btn.dataset.removeDiaryMovie);
+          const visitId = Number(btn.dataset.removeDiaryVisit || 0);
+          const watchCount = Number(btn.dataset.removeDiaryWatches || 1);
+          const title = btn.dataset.removeDiaryTitle || "this movie";
+          btn.disabled = true;
+          btn.textContent = "…";
+          try {
+            let res;
+            if (watchCount > 1 && visitId) {
+              res = await api.deleteMovieVisit(movieId, visitId);
+              showToast(`Removed 1 screening of "${title}" from Diary`);
+            } else {
+              res = await api.deleteMovieLog(movieId);
+              showToast(`Removed "${title}" from your Diary & Watched list`);
+            }
+            try {
+              const sResp = await api.getStatsSummary(state.dashboardYear);
+              state.stats = sResp?.stats || res?.stats || state.stats;
+            } catch {
+              if (res?.stats) state.stats = res.stats;
+            }
+            updateHeader();
+            await loadDiary();
+          } catch (err) {
+            showToast(err.message || "Could not remove movie log", "error");
+            btn.disabled = false;
+            btn.textContent = "✕ Remove";
+          }
+        });
+      });
       target.querySelectorAll("[data-open-movie]").forEach((row) => {
         row.addEventListener("click", () => openMovieModal(Number(row.dataset.openMovie)));
       });
@@ -2008,6 +2057,10 @@ async function renderDiary() {
     }
   };
 
+  const diaryTheatreEl = mainEl.querySelector("#d-theatre");
+  if (diaryTheatreEl) {
+    attachTheatreAutocomplete(diaryTheatreEl, { onSelect: () => loadDiary() });
+  }
   mainEl.querySelector("#diary-filter-form").addEventListener("submit", (e) => {
     e.preventDefault();
     loadDiary();
@@ -2264,9 +2317,9 @@ function bindAuthGate() {
   mainEl.querySelector("#gate-login-btn")?.addEventListener("click", () => openAuthModal("login"));
 }
 
-async function renderCurrentRoute() {
+async function renderCurrentRoute(prefetchedGridData = null) {
   updateHeader();
-  if (state.route === "movies") await renderMoviesView();
+  if (state.route === "movies") await renderMoviesView(prefetchedGridData);
   else if (state.route === "watchlist") await renderWatchlist();
   else if (state.route === "diary") await renderDiary();
   else if (state.route === "lists") await renderLists();
@@ -2404,18 +2457,38 @@ async function bootstrap() {
 
   const pendingNotice = consumePendingLogoutNotice();
   let serverExpired = false;
+  let initialGridData = null;
 
   try {
-    const [meta, me, wrStatus] = await Promise.all([
+    const isInitialMovies = state.route === "movies";
+    const [meta, me, homeData, gridData] = await Promise.all([
       api.getMeta(),
       api.getMe(state.dashboardYear),
-      api.getWrappedStatus().catch(() => null),
+      isInitialMovies ? api.getHome(state.dashboardYear, false).catch(() => null) : Promise.resolve(null),
+      isInitialMovies
+        ? api
+            .searchMovies({
+              industry: state.filters.industry,
+              sort: "popularity",
+              page: state.filters.page,
+              limit: 36,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
     state.meta = meta;
     state.user = me.user;
     state.stats = me.stats;
-    if (wrStatus?.current) state.wrappedStatus = wrStatus.current;
-    else if (me.stats?.wrapped_status) state.wrappedStatus = me.stats.wrapped_status;
+    if (homeData) {
+      state.carousel.new_releases = homeData.new_releases || [];
+      state.carousel.upcoming = homeData.upcoming || [];
+      if (homeData.wrapped_status) state.wrappedStatus = homeData.wrapped_status;
+    }
+    if (!state.wrappedStatus && me.stats?.wrapped_status) {
+      state.wrappedStatus = me.stats.wrapped_status;
+    }
+    if (gridData) initialGridData = gridData;
+
     if (me.session_idle_timeout_seconds) {
       state.sessionIdleTimeoutMs = Number(me.session_idle_timeout_seconds) * 1000;
     }
@@ -2424,9 +2497,14 @@ async function bootstrap() {
     syncActorDatalist();
     populateOverlaySelects();
     if (state.user) {
-      const listsResp = await api.getLists().catch(() => ({ lists: [] }));
-      state.lists = listsResp.lists || [];
       startInactivityWatchdog();
+      // Load user's custom lists in the background so homepage never waits for it
+      api
+        .getLists()
+        .then((listsResp) => {
+          state.lists = listsResp?.lists || [];
+        })
+        .catch(() => {});
     }
   } catch (err) {
     showToast(`Startup error: ${err.message}`, "error");
@@ -2441,7 +2519,7 @@ async function bootstrap() {
   }
 
   updateHeader();
-  await renderCurrentRoute();
+  await renderCurrentRoute(initialGridData);
 
   if (!state.user && state.logoutNotice) {
     if (state.logoutNotice.reason === "idle") {

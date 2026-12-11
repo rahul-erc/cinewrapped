@@ -1,10 +1,12 @@
-"""Annual Cinema Wrapped analytics engine & December release-gate logic.
+"""Annual Cinema Wrapped analytics engine & exclusive Dec 10–Dec 31 release-gate logic.
 
-Release Schedule Rule (repeats dynamically every year):
-- Teaser / Countdown window: opens after Dec 4 (Dec 5 – Dec 9, inclusive).
-- Official Trigger / Unlock: Dec 10 onwards (month == 12 and day >= 10).
-- Past completed years (year < today.year): always unlocked in the Official Archive.
-- Future years (year > today.year): locked ("future") until Dec 10 of that year.
+Release Schedule Rule (repeats automatically every year):
+- Active Season Window: December 10 through December 31 (month == 12 and 10 <= day <= 31).
+  - On Dec 10, Wrapped automatically activates and appears in the navbar & homepage.
+  - Current year & past completed years are unlocked and downloadable as 7 archival 35mm cards.
+- Off-Season (Jan 1 – Dec 9):
+  - Completely hidden (`is_visible = False`, `is_season_active = False`, `is_unlocked = False`).
+  - Automatically re-activates on December 10 of that year.
 """
 
 from __future__ import annotations
@@ -18,14 +20,16 @@ from typing import Any, Callable
 
 from .config import SUPPORTED_CURRENCIES
 
-WRAPPED_TEASER_MONTH = 12
-WRAPPED_TEASER_START_DAY = 5  # "after Dec 4th"
 WRAPPED_UNLOCK_MONTH = 12
-WRAPPED_UNLOCK_DAY = 10  # "should only trigger on Dec 10th"
+WRAPPED_UNLOCK_DAY = 10  # Activates strictly on Dec 10
+WRAPPED_END_DAY = 31  # Remains live through Dec 31, then hides on Jan 1
+WRAPPED_TEASER_MONTH = 12
+WRAPPED_TEASER_START_DAY = 10
 
 PLATFORM_LABELS: dict[str, dict[str, str]] = {
     "bookmyshow": {"id": "bookmyshow", "label": "BOOKMYSHOW", "color": "#e52e3d"},
-    "district": {"id": "district", "label": "DISTRICT", "color": "#8b5cf6"},
+    "district": {"id": "district", "label": "DISTRICT", "color": "#f97316"},
+    "cinepolis": {"id": "cinepolis", "label": "CINÉPOLIS", "color": "#e5b23a"},
     "cinema_direct": {"id": "cinema_direct", "label": "CINEMA DIRECT", "color": "#e5b23a"},
     "manual": {"id": "manual", "label": "CINEWRAPPED", "color": "#f97316"},
     "ott": {"id": "ott", "label": "HOME / OTT", "color": "#64748b"},
@@ -33,6 +37,12 @@ PLATFORM_LABELS: dict[str, dict[str, str]] = {
 
 KNOWN_CHAINS = (
     ("AMB Cinemas", "AMB Cinemas"),
+    ("ALLU Cinemas", "ALLU Cinemas"),
+    ("AAA Cinemas", "AAA Cinemas"),
+    ("AAA", "AAA Cinemas"),
+    ("ABR Cinemas", "ABR Cinemas"),
+    ("Aparna Cinemas", "Aparna Cinemas"),
+    ("Capital Cinemas", "Capital Cinemas"),
     ("Cinépolis", "Cinépolis"),
     ("Cinepolis", "Cinépolis"),
     ("PVR INOX", "PVR INOX"),
@@ -42,8 +52,14 @@ KNOWN_CHAINS = (
     ("Prasads", "Prasads"),
     ("Sathyam", "SPI Sathyam"),
     ("AGS", "AGS Cinemas"),
+    ("Rohini", "Rohini Silver Screens"),
+    ("Vettri", "Vettri Theatres"),
+    ("Mayajaal", "Mayajaal"),
     ("Asian", "Asian Cinemas"),
-    ("AAA", "AAA Cinemas"),
+    ("Mythri", "Mythri Cinemas"),
+    ("MovieMax", "MovieMax"),
+    ("Gopalan", "Gopalan Cinemas"),
+    ("G3 Theatres", "G3 Theatres"),
     ("Miraj", "Miraj Cinemas"),
     ("Carnival", "Carnival Cinemas"),
     ("AMC", "AMC Theatres"),
@@ -52,84 +68,104 @@ KNOWN_CHAINS = (
 )
 
 
-def compute_wrapped_availability(year: int, today: date | None = None) -> dict[str, Any]:
-    """Return strict availability status for a given Cinema Wrapped year."""
+def is_wrapped_season_active(today: date | None = None) -> bool:
+    """Return True strictly between December 10 and December 31 (inclusive) each year."""
     ref = today or date.today()
-    teaser_start = date(year, WRAPPED_TEASER_MONTH, WRAPPED_TEASER_START_DAY)
-    unlock_date = date(year, WRAPPED_UNLOCK_MONTH, WRAPPED_UNLOCK_DAY)
+    return ref.month == WRAPPED_UNLOCK_MONTH and WRAPPED_UNLOCK_DAY <= ref.day <= WRAPPED_END_DAY
 
-    if year < ref.year:
+
+def compute_wrapped_availability(year: int, today: date | None = None) -> dict[str, Any]:
+    """Return strict Dec 10–Dec 31 annual availability status for a given Cinema Wrapped year."""
+    ref = today or date.today()
+    season_active = is_wrapped_season_active(ref)
+    unlock_date = date(year, WRAPPED_UNLOCK_MONTH, WRAPPED_UNLOCK_DAY)
+    window_end = date(year, WRAPPED_UNLOCK_MONTH, WRAPPED_END_DAY)
+    cur_unlock = date(ref.year, WRAPPED_UNLOCK_MONTH, WRAPPED_UNLOCK_DAY)
+    cur_end = date(ref.year, WRAPPED_UNLOCK_MONTH, WRAPPED_END_DAY)
+
+    # Off-season (Jan 1 – Dec 9): Wrapped is completely hidden & locked until Dec 10.
+    if not season_active:
+        target_unlock = unlock_date if year > ref.year else cur_unlock
+        days_left = max(1, (target_unlock - ref).days)
         return {
             "year": year,
             "today": ref.isoformat(),
-            "status": "unlocked",
-            "is_unlocked": True,
+            "status": "future" if year > ref.year else "hidden",
+            "is_season_active": False,
+            "is_visible": False,
+            "is_unlocked": False,
             "is_teaser_active": False,
-            "auto_triggered": True,
-            "teaser_start_date": teaser_start.isoformat(),
+            "auto_triggered": False,
+            "window_start": cur_unlock.isoformat(),
+            "window_end": cur_end.isoformat(),
+            "teaser_start_date": unlock_date.isoformat(),
             "unlock_date": unlock_date.isoformat(),
-            "days_until_unlock": 0,
-            "message": f"Official {year} Cinema Wrapped Archive — Unlocked.",
+            "days_until_unlock": days_left,
+            "days_remaining": 0,
+            "message": (
+                f"Cinema Wrapped opens exclusively from December 10 to December 31 every year. "
+                f"Returns in {days_left} {'day' if days_left == 1 else 'days'} on Dec 10, {target_unlock.year}."
+            ),
         }
+
+    # Active Season (Dec 10 – Dec 31): Wrapped is LIVE & visible in the UI!
+    days_remaining = max(0, (cur_end - ref).days)
 
     if year > ref.year:
         return {
             "year": year,
             "today": ref.isoformat(),
             "status": "future",
+            "is_season_active": True,
+            "is_visible": True,
             "is_unlocked": False,
             "is_teaser_active": False,
             "auto_triggered": False,
-            "teaser_start_date": teaser_start.isoformat(),
+            "window_start": unlock_date.isoformat(),
+            "window_end": window_end.isoformat(),
+            "teaser_start_date": unlock_date.isoformat(),
             "unlock_date": unlock_date.isoformat(),
             "days_until_unlock": max(0, (unlock_date - ref).days),
+            "days_remaining": days_remaining,
             "message": f"{year} Cinema Wrapped arrives on December 10, {year}.",
         }
 
-    # Current year (year == ref.year)
-    if ref >= unlock_date:
+    if year < ref.year:
         return {
             "year": year,
             "today": ref.isoformat(),
             "status": "unlocked",
+            "is_season_active": True,
+            "is_visible": True,
             "is_unlocked": True,
-            "is_teaser_active": True,
+            "is_teaser_active": False,
             "auto_triggered": True,
-            "teaser_start_date": teaser_start.isoformat(),
+            "window_start": cur_unlock.isoformat(),
+            "window_end": cur_end.isoformat(),
+            "teaser_start_date": unlock_date.isoformat(),
             "unlock_date": unlock_date.isoformat(),
             "days_until_unlock": 0,
-            "message": f"Your {year} Cinema Wrapped is LIVE! Unlocked on Dec 10, {year}.",
+            "days_remaining": days_remaining,
+            "message": f"Official {year} Cinema Wrapped Archive — Unlocked during Dec 10–31.",
         }
 
-    days_left = (unlock_date - ref).days
-    if ref >= teaser_start:
-        return {
-            "year": year,
-            "today": ref.isoformat(),
-            "status": "countdown",
-            "is_unlocked": False,
-            "is_teaser_active": True,
-            "auto_triggered": False,
-            "teaser_start_date": teaser_start.isoformat(),
-            "unlock_date": unlock_date.isoformat(),
-            "days_until_unlock": days_left,
-            "message": (
-                f"{year} Cinema Wrapped officially triggers on December 10, {year} "
-                f"({days_left} {'day' if days_left == 1 else 'days'} to go)."
-            ),
-        }
-
+    # Current year during Dec 10 – Dec 31
     return {
         "year": year,
         "today": ref.isoformat(),
-        "status": "locked",
-        "is_unlocked": False,
-        "is_teaser_active": False,
-        "auto_triggered": False,
-        "teaser_start_date": teaser_start.isoformat(),
+        "status": "unlocked",
+        "is_season_active": True,
+        "is_visible": True,
+        "is_unlocked": True,
+        "is_teaser_active": True,
+        "auto_triggered": True,
+        "window_start": unlock_date.isoformat(),
+        "window_end": window_end.isoformat(),
+        "teaser_start_date": unlock_date.isoformat(),
         "unlock_date": unlock_date.isoformat(),
-        "days_until_unlock": days_left,
-        "message": f"{year} Cinema Wrapped teaser opens after Dec 4 and triggers on Dec 10, {year}.",
+        "days_until_unlock": 0,
+        "days_remaining": days_remaining,
+        "message": f"Your {year} Cinema Wrapped is LIVE! Available exclusively Dec 10 – Dec 31, {year}.",
     }
 
 

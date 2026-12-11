@@ -176,12 +176,13 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
         page.click("#movie-modal-close")
         page.wait_for_timeout(150)
 
-        # Open Connect BMS / District from Profile Dropdown
+        # Open Connect BMS / District / Cinépolis from Profile Dropdown
         page.click("#user-menu-trigger")
         page.wait_for_selector("#menu-ticket-portals")
         page.click("#menu-ticket-portals")
         page.wait_for_selector('[data-portal-card="bookmyshow"]', timeout=6000)
         page.wait_for_selector('[data-portal-card="district"]', timeout=6000)
+        page.wait_for_selector('[data-portal-card="cinepolis"]', timeout=6000)
         page.screenshot(path=str(SCREENSHOT_DIR / "v7_ticket_portals_desktop.png"))
         page.click("#form-modal-close")
         page.wait_for_timeout(150)
@@ -203,16 +204,48 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
             tmp_avatar.unlink(missing_ok=True)
         page.keyboard.press("Escape")
 
-        # 5. Watchlist (+ Letterboxd CSV), Diary & Spend (Dynamic Year Dropdown), Custom Lists
+        # 5. Watchlist (+ Letterboxd CSV), Diary & Spend (Dynamic Year Dropdown + 1-click Remove), Custom Lists
         page.click("#nav-watchlist")
         page.wait_for_selector("#wl-import-csv-btn")
         page.click("#nav-diary")
         page.wait_for_selector("#diary-year-select")
         page.select_option("#diary-year-select", "2026")
         page.wait_for_function("() => document.querySelector('.diary-summary-strip')?.textContent.includes('2026 Box-Office Spend')")
+        page.wait_for_selector(".diary-table .diary-remove-btn")
+        self.assertGreater(page.locator(".diary-table .diary-remove-btn").count(), 0)
         page.screenshot(path=str(SCREENSHOT_DIR / "v10_diary_rewatches.png"))
+
+        # End-to-end accidental-log removal test: log an unwatched movie, verify 'Remove Movie Log' in modal,
+        # then remove it in 1 click from Diary & Spend and verify it vanishes cleanly!
+        accidental_id = page.evaluate(
+            """async () => {
+                const r = await fetch('/api/movies?limit=30');
+                const d = await r.json();
+                const target = d.results.find(m => !m.user_state?.watched);
+                if (!target) return null;
+                await fetch(`/api/movies/${target.id}/log`, {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({watched: true, money_spent: 310, currency: 'INR', theatre_location: 'Test Accidental Theatre', watched_date: '2026-06-15'})
+                });
+                return target.id;
+            }"""
+        )
+        self.assertIsNotNone(accidental_id, "Expected an unwatched movie to test accidental log removal")
         page.select_option("#diary-year-select", "")
-        page.wait_for_selector(".diary-table")
+        page.wait_for_selector(f'.diary-table [data-remove-diary-movie="{accidental_id}"]', timeout=6000)
+        # Open its modal first and verify prominent crimson Remove Movie Log button is visible
+        page.click(f'.diary-table tr[data-open-movie="{accidental_id}"]')
+        page.wait_for_selector("#delete-log-btn", timeout=6000)
+        self.assertIn("Remove Movie Log", page.text_content("#delete-log-btn") or "")
+        page.click("#movie-modal-close")
+        page.wait_for_timeout(150)
+        # Now remove it in 1 click directly from the Diary row!
+        page.click(f'.diary-table [data-remove-diary-movie="{accidental_id}"]')
+        page.wait_for_function(
+            f"() => !document.querySelector('.diary-table [data-remove-diary-movie=\"{accidental_id}\"]')"
+        )
+
         page.click("#nav-lists")
         page.wait_for_selector(".lists-grid")
 
@@ -347,7 +380,18 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
         page.click("#quick-rewatch-pill-btn")
         page.wait_for_selector("#rewatch-drawer:not([hidden])")
         page.fill("#rw-money-spent", "540")
-        page.fill("#rw-theatre-location", "PVR ICON — Hyderabad")
+        # Verify Smart Theatre Autocomplete: typing "bangalore" matches Bengaluru venues, "vijayawada" matches Vijayawada venues, and manual custom entry works!
+        page.click("#rw-theatre-location")
+        page.fill("#rw-theatre-location", "bangalore")
+        page.wait_for_selector("#rewatch-drawer .theatre-ac-menu:not([hidden]) .theatre-ac-item", timeout=4000)
+        self.assertIn("Bengaluru", page.text_content("#rewatch-drawer .theatre-ac-menu") or "")
+        page.fill("#rw-theatre-location", "vijayawada capital")
+        page.wait_for_selector("#rewatch-drawer .theatre-ac-menu:not([hidden]) .theatre-ac-item", timeout=4000)
+        self.assertIn("Capital Cinemas", page.text_content("#rewatch-drawer .theatre-ac-menu") or "")
+        page.fill("#rw-theatre-location", "My Custom Indie Cinema — Vizag")
+        self.assertIn("Use custom theatre", page.text_content("#rewatch-drawer .theatre-ac-menu") or "")
+        page.fill("#rw-theatre-location", "PVR ICON: Next Galleria, HITEC City (Madhapur) — Hyderabad")
+        page.keyboard.press("Escape")
         page.fill("#rw-tickets", "2")
         page.select_option("#rw-format", "IMAX 2D")
         page.fill("#rw-notes", "E2E rewatch verification")
@@ -367,13 +411,10 @@ class CineLedgerBrowserE2ETests(unittest.TestCase):
         )
         page.click("#movie-modal-close")
 
-        # 2. Navigate to #wrapped -> verify December countdown gate (prior to Dec 10)
+        # 2. Navigate to #wrapped (LIVE during Dec 10–Dec 31!)
+        page.wait_for_selector("#nav-wrapped:not([hidden])", timeout=6000)
         page.click("#nav-wrapped")
         page.wait_for_selector("#wrapped-year-select", timeout=8000)
-        if page.locator("#wrapped-lock-gate").count() > 0:
-            self.assertIn("December 10", page.text_content("#wrapped-lock-gate") or "")
-            page.screenshot(path=str(SCREENSHOT_DIR / "v10_wrapped_countdown_gate.png"))
-            page.click("#wrapped-preview-btn")
 
         # 3. Verify all 7 35mm archival templates in Story Deck
         page.wait_for_selector('[data-cw-card="movie-count"]', timeout=8000)

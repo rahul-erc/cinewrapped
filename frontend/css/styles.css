@@ -2734,6 +2734,12 @@ img {
   color: #f7c959;
 }
 
+.portal-brand-cinepolis {
+  background: rgba(249, 115, 22, 0.18);
+  border: 1px solid rgba(249, 115, 22, 0.52);
+  color: #fb923c;
+}
+
 .portal-card-title {
   font-weight: 800;
   font-size: 0.94rem;
@@ -4179,6 +4185,13 @@ img {
   border: 1px solid rgba(229, 46, 61, 0.42);
 }
 
+.diary-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 .diary-rewatch-btn {
   padding: 4px 8px !important;
   font-size: 0.72rem !important;
@@ -4188,6 +4201,148 @@ img {
 .diary-rewatch-btn:hover {
   border-color: var(--accent) !important;
   color: var(--ink-primary) !important;
+}
+
+.diary-remove-btn {
+  padding: 4px 8px !important;
+  font-size: 0.72rem !important;
+  min-height: 28px;
+}
+
+.synced-event-del-btn {
+  padding: 4px 8px !important;
+  min-height: 28px;
+  font-size: 0.76rem !important;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+/* Smart Theatre Autocomplete Combobox (Bengaluru, Hyderabad, Chennai, Vijayawada + Custom Entry) */
+.theatre-ac-wrap {
+  position: relative;
+}
+
+.theatre-ac-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  right: 0;
+  z-index: 65;
+  background: #09090b;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(229, 46, 61, 0.15);
+  overflow: hidden;
+  max-height: 296px;
+  display: flex;
+  flex-direction: column;
+}
+
+.theatre-ac-menu[hidden] {
+  display: none !important;
+}
+
+.theatre-ac-cities {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: #050507;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.theatre-ac-cities::-webkit-scrollbar {
+  display: none;
+}
+
+.theatre-ac-city-pill {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ink-secondary);
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.theatre-ac-city-pill:hover {
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.theatre-ac-city-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.theatre-ac-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.theatre-ac-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.theatre-ac-item:hover,
+.theatre-ac-item.active {
+  background: rgba(229, 46, 61, 0.16);
+}
+
+.theatre-ac-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.theatre-ac-city {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--star-gold);
+}
+
+.theatre-ac-custom {
+  border-top: 1px dashed rgba(255, 255, 255, 0.12);
+  margin-top: 3px;
+  padding-top: 9px;
+  color: var(--star-gold);
+}
+
+.theatre-ac-empty {
+  padding: 10px 12px;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  text-align: center;
 }
 
 /* Home December Cinema Wrapped Teaser / Launch Banner */

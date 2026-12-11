@@ -56,7 +56,8 @@ function qs(params) {
 
 export const api = {
   getMeta: () => request("/api/meta"),
-  getHome: (year = "") => request(`/api/home${qs({ year })}`),
+  getHome: (year = "", includeStats = true) =>
+    request(`/api/home${qs({ year, include_stats: includeStats ? "" : "0" })}`),
   getStatsSummary: (year = "") => request(`/api/stats/summary${qs({ year })}`),
   getSyncStatus: () => request("/api/sync/status"),
   syncReleases: (body = {}) => request("/api/sync/releases", { method: "POST", body }),
@@ -152,5 +153,8 @@ export const api = {
   syncGmailTickets: (auto = false) =>
     request(`/api/integrations/gmail/sync${auto ? "?auto=true" : ""}`, { method: "POST" }),
   disconnectGmail: () => request("/api/integrations/gmail/disconnect", { method: "DELETE" }),
+  deleteTicketEvent: (eventId) =>
+    request(`/api/integrations/tickets/events/${eventId}`, { method: "DELETE" }),
 };
+
 

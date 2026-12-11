@@ -534,6 +534,66 @@ class CineLedgerFunctionalTests(unittest.TestCase):
             self.assertEqual(sc, 400)
             self.assertIn("GOOGLE_CLIENT_ID", rc["detail"])
 
+        # 8. Cinépolis India portal import + 1-click undo/delete event restores spend cleanly
+        self.assertIn("cinepolis", rr["portals"])
+        cp_receipt = (
+            "Cinépolis E-Ticket Confirmed\n"
+            "Confirmation Number: CIN-TEST-5544\n"
+            "Movie: Amaran (Tamil)\n"
+            "Cinema: Cinépolis Lulu Mall, Kochi (Audi 2)\n"
+            "Show Date: 08 Dec 2026 | 08:15 PM\n"
+            "Grand Total: ₹550.00\n"
+        )
+        scp, rcp = self.client.request(
+            "POST",
+            "/api/integrations/tickets/parse-import",
+            json_body={"raw_text": cp_receipt, "portal": "auto", "sender": "noreply@cinepolisindia.com"},
+        )
+        self.assertEqual(scp, 200)
+        self.assertEqual(rcp["event"]["portal"], "cinepolis")
+        self.assertEqual(rcp["event"]["money_spent"], 550.0)
+        cp_eid = rcp["event"]["id"]
+        sdel, rdel = self.client.request("DELETE", f"/api/integrations/tickets/events/{cp_eid}")
+        self.assertEqual(sdel, 200)
+        self.assertTrue(rdel["ok"])
+        remaining_eids = [e["id"] for e in rdel["portal_state"]["events"]]
+        self.assertNotIn(cp_eid, remaining_eids)
+
+        # Automated Gmail sync must NOT re-import a ticket the user explicitly removed
+        from app.ticket_sync import ingest_ticket_booking
+        uid = int(self.client.request("GET", "/api/auth/me")[1]["user"]["id"])
+        re_gmail = ingest_ticket_booking(
+            user_id=uid,
+            raw_text=cp_receipt,
+            portal_hint="auto",
+            sender="noreply@cinepolisindia.com",
+            source_channel="gmail_oauth",
+            strict_email_mode=True,
+        )
+        self.assertTrue(re_gmail["duplicate"])
+        self.assertTrue(re_gmail.get("dismissed"))
+
+        # Manual re-import works, and deleting via DELETE /api/movies/{movie_id}/log clears Diary + Recently Synced Tickets
+        scp2, rcp2 = self.client.request(
+            "POST",
+            "/api/integrations/tickets/parse-import",
+            json_body={"raw_text": cp_receipt, "portal": "auto", "sender": "noreply@cinepolisindia.com"},
+        )
+        self.assertEqual(scp2, 200)
+        self.assertFalse(rcp2["duplicate"])
+        cp_mid = int(rcp2["movie_id"])
+        sdm, rdm = self.client.request("DELETE", f"/api/movies/{cp_mid}/log")
+        self.assertEqual(sdm, 200)
+        self.assertTrue(rdm["ok"])
+        sp_after, rp_after = self.client.request("GET", "/api/integrations/portals")
+        self.assertEqual(sp_after, 200)
+        self.assertNotIn(rcp2["event"]["id"], [e["id"] for e in rp_after["events"]])
+
+        # 9. Privacy Policy & Terms pages ready for Google Cloud OAuth Consent Screen
+        spriv, priv_html = self.client.request("GET", "/privacy")
+        self.assertEqual(spriv, 200)
+        self.assertIn("CineWrapped Privacy Policy", priv_html if isinstance(priv_html, str) else priv_html.decode("utf-8", errors="ignore"))
+
     def test_08_year_wise_stats_and_diary_spend_filter(self) -> None:
         # User already has 2025 (RRR ₹620) and 2026 (Kalki ₹980 + Stree 2 ₹720 = ₹1700) visits logged in prior tests
         s2026, r2026 = self.client.request("GET", "/api/stats/summary", params={"year": 2026})
@@ -787,61 +847,87 @@ class CineLedgerFunctionalTests(unittest.TestCase):
         )
 
     def test_11_annual_cinema_wrapped_gate_preview_and_dynamic_metrics(self) -> None:
-        from datetime import date
+        from datetime import date as real_date
+        from unittest.mock import patch
+        import app.main as main_mod
 
-        today = date.today()
+        today = real_date.today()
         cur_yr = today.year
 
-        ss, status_data = self.client.request("GET", "/api/wrapped/status")
-        self.assertEqual(ss, 200)
-        self.assertEqual(status_data["current_year"], cur_yr)
-        self.assertGreaterEqual(len(status_data["years"]), 11)
+        # Verify /api/meta exposes full curated theatre directory for Bengaluru, Hyderabad, Chennai, Vijayawada
+        sm, meta_data = self.client.request("GET", "/api/meta")
+        self.assertEqual(sm, 200)
+        theatres_joined = "\n".join(meta_data["theatres"]).lower()
+        for city in ("bengaluru", "hyderabad", "chennai", "vijayawada"):
+            self.assertIn(city, theatres_joined)
+        self.assertGreaterEqual(len(meta_data["theatres"]), 180)
 
-        # Current year release gate check (before Dec 10 -> strictly locked unless ?preview=true)
-        sc, cur_resp = self.client.request("GET", f"/api/wrapped/{cur_yr}")
-        self.assertEqual(sc, 200)
-        if today < date(cur_yr, 12, 10):
-            self.assertFalse(cur_resp["availability"]["is_unlocked"])
-            self.assertIsNone(cur_resp["wrapped"])
-            if today >= date(cur_yr, 12, 5):
-                self.assertEqual(cur_resp["availability"]["status"], "countdown")
-                self.assertTrue(cur_resp["availability"]["is_teaser_active"])
+        # Active season (Dec 10–31): test directly with Dec 15 date so test is deterministic year-round
+        class _Dec15Date(real_date):
+            @classmethod
+            def today(cls):
+                return real_date(cur_yr, 12, 15)
 
-        # Explicit preview returns full dynamic metrics clearly flagged is_preview (when before Dec 10)
-        sp, prev_resp = self.client.request("GET", f"/api/wrapped/{cur_yr}", params={"preview": "true"})
-        self.assertEqual(sp, 200)
-        w = prev_resp["wrapped"]
-        self.assertIsNotNone(w)
-        if today < date(cur_yr, 12, 10):
-            self.assertTrue(prev_resp["is_preview"])
-        self.assertEqual(w["unique_movies"], 3)
-        self.assertEqual(w["cinema_visits"], 4)
-        self.assertEqual(w["tickets_booked"], 6)
-        self.assertEqual(w["rewatch_count"], 2)
-        self.assertEqual(w["total_spend"], 1950.0)
-        self.assertEqual(w["first_movie"]["watched_date"], "2026-01-05")
-        self.assertEqual(w["last_movie"]["watched_date"], "2026-12-05")
-        self.assertEqual(w["most_watched"]["watch_count"], 2)
-        self.assertEqual(w["top_rated"]["rating"], 5.0)
-        self.assertEqual(w["top_cinema"]["name"], "AMB Cinemas")
-        self.assertEqual(w["top_cinema"]["visits"], 3)
-        self.assertEqual(w["longest_streak_days"], 2)
-        self.assertGreaterEqual(len(w["top_languages"]), 1)
-        self.assertGreaterEqual(len(w["booking_platforms"]), 3)
-        self.assertTrue(w["personality"]["title"])
+        with patch.object(main_mod, "date", _Dec15Date):
+            ss, status_data = self.client.request("GET", "/api/wrapped/status")
+            self.assertEqual(ss, 200)
+            self.assertEqual(status_data["current_year"], cur_yr)
+            self.assertTrue(status_data["is_season_active"])
+            self.assertTrue(status_data["is_visible"])
+            self.assertGreaterEqual(len(status_data["years"]), 11)
 
-        # Past year (2025) is always unlocked without preview flag
-        spast, past_resp = self.client.request("GET", f"/api/wrapped/{cur_yr - 1}")
-        self.assertEqual(spast, 200)
-        self.assertTrue(past_resp["availability"]["is_unlocked"])
-        self.assertFalse(past_resp["is_preview"])
-        self.assertEqual(past_resp["wrapped"]["total_spend"], 400.0)
+            sc, cur_resp = self.client.request("GET", f"/api/wrapped/{cur_yr}")
+            self.assertEqual(sc, 200)
+            self.assertTrue(cur_resp["availability"]["is_unlocked"])
+            self.assertTrue(cur_resp["availability"]["is_visible"])
+            w = cur_resp["wrapped"]
+            self.assertIsNotNone(w)
+            self.assertEqual(w["unique_movies"], 3)
+            self.assertEqual(w["cinema_visits"], 4)
+            self.assertEqual(w["tickets_booked"], 6)
+            self.assertEqual(w["rewatch_count"], 2)
+            self.assertEqual(w["total_spend"], 1950.0)
+            self.assertEqual(w["first_movie"]["watched_date"], "2026-01-05")
+            self.assertEqual(w["last_movie"]["watched_date"], "2026-12-05")
+            self.assertEqual(w["most_watched"]["watch_count"], 2)
+            self.assertEqual(w["top_rated"]["rating"], 5.0)
+            self.assertEqual(w["top_cinema"]["name"], "AMB Cinemas")
+            self.assertEqual(w["top_cinema"]["visits"], 3)
+            self.assertEqual(w["longest_streak_days"], 2)
+            self.assertGreaterEqual(len(w["top_languages"]), 1)
+            self.assertGreaterEqual(len(w["booking_platforms"]), 3)
+            self.assertTrue(w["personality"]["title"])
 
-        # Future year (cur_yr + 1) remains locked even when preview=true
-        sfut, fut_resp = self.client.request("GET", f"/api/wrapped/{cur_yr + 1}", params={"preview": "true"})
-        self.assertEqual(sfut, 200)
-        self.assertEqual(fut_resp["availability"]["status"], "future")
-        self.assertIsNone(fut_resp["wrapped"])
+            # Past year (2025) is unlocked during Dec 10–31
+            spast, past_resp = self.client.request("GET", f"/api/wrapped/{cur_yr - 1}")
+            self.assertEqual(spast, 200)
+            self.assertTrue(past_resp["availability"]["is_unlocked"])
+            self.assertEqual(past_resp["wrapped"]["total_spend"], 400.0)
+
+            # Future year remains locked even during Dec 10–31
+            sfut, fut_resp = self.client.request("GET", f"/api/wrapped/{cur_yr + 1}")
+            self.assertEqual(sfut, 200)
+            self.assertEqual(fut_resp["availability"]["status"], "future")
+            self.assertIsNone(fut_resp["wrapped"])
+
+        # Off-season (Jan 1 and June 15): strictly HIDDEN & locked with NO bypass even if ?preview=true!
+        for off_dt in (real_date(cur_yr + 1, 1, 1), real_date(cur_yr, 6, 15), real_date(cur_yr, 12, 9)):
+            class _OffDate(real_date):
+                @classmethod
+                def today(cls, _d=off_dt):
+                    return _d
+
+            with patch.object(main_mod, "date", _OffDate):
+                s_off_st, off_st = self.client.request("GET", "/api/wrapped/status")
+                self.assertEqual(s_off_st, 200)
+                self.assertFalse(off_st["is_season_active"])
+                self.assertFalse(off_st["is_visible"])
+
+                s_off, off_resp = self.client.request("GET", f"/api/wrapped/{cur_yr}", params={"preview": "true"})
+                self.assertEqual(s_off, 200)
+                self.assertFalse(off_resp["availability"]["is_visible"])
+                self.assertFalse(off_resp["availability"]["is_unlocked"])
+                self.assertIsNone(off_resp["wrapped"])
 
 
 if __name__ == "__main__":

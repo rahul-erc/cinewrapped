@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -120,7 +122,7 @@ CREATE TABLE IF NOT EXISTS list_items (
 CREATE TABLE IF NOT EXISTS ticket_portal_connections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district')),
+    portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
     connected INTEGER NOT NULL DEFAULT 0,
     account_email TEXT NOT NULL DEFAULT '',
     default_city TEXT NOT NULL DEFAULT '',
@@ -135,7 +137,7 @@ CREATE TABLE IF NOT EXISTS ticket_portal_connections (
 CREATE TABLE IF NOT EXISTS ticket_sync_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district')),
+    portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
     booking_id TEXT NOT NULL DEFAULT '',
     movie_id INTEGER REFERENCES movies(id) ON DELETE SET NULL,
     movie_title TEXT NOT NULL,
@@ -304,7 +306,7 @@ POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS ticket_portal_connections (
         id SERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district')),
+        portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
         connected INTEGER NOT NULL DEFAULT 0,
         account_email TEXT NOT NULL DEFAULT '',
         default_city TEXT NOT NULL DEFAULT '',
@@ -320,7 +322,7 @@ POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS ticket_sync_events (
         id SERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district')),
+        portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
         booking_id TEXT NOT NULL DEFAULT '',
         movie_id INTEGER REFERENCES movies(id) ON DELETE SET NULL,
         movie_title TEXT NOT NULL,
@@ -655,35 +657,134 @@ class _PGCursorWrapper:
         self._cur.close()
 
 
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, list[tuple[Any, float]]] = {}
+_PG_POOL_MAX_SIZE = 6
+_PG_POOL_MAX_IDLE_SECONDS = 210.0  # Below Neon's 5-min scale-to-zero idle close
+
+
+def _open_fresh_pg_raw(url: str) -> Any:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    kwargs: dict[str, Any] = {
+        "row_factory": _dual_row_factory,
+        "connect_timeout": 10,
+    }
+    if "sslmode=" not in (parsed.query or "").lower() and host not in ("localhost", "127.0.0.1", "::1", ""):
+        kwargs["sslmode"] = "require"
+    return psycopg.connect(url, **kwargs)
+
+
+def _acquire_pg_raw(url: str) -> tuple[Any, bool]:
+    """Pop a warm live PostgreSQL connection from the container pool, or open a fresh one."""
+    now = time.monotonic()
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(url)
+        while pool:
+            raw_conn, returned_at = pool.pop()
+            if (now - returned_at) > _PG_POOL_MAX_IDLE_SECONDS or raw_conn.closed or raw_conn.broken:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+                continue
+            return raw_conn, True
+    return _open_fresh_pg_raw(url), False
+
+
+def _release_pg_raw(url: str, raw_conn: Any, *, discard: bool = False) -> None:
+    if discard or raw_conn is None or raw_conn.closed or raw_conn.broken:
+        try:
+            if raw_conn is not None and not raw_conn.closed:
+                raw_conn.close()
+        except Exception:
+            pass
+        return
+    now = time.monotonic()
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.setdefault(url, [])
+        if len(pool) < _PG_POOL_MAX_SIZE:
+            pool.append((raw_conn, now))
+            return
+    try:
+        raw_conn.close()
+    except Exception:
+        pass
+
+
+def close_pg_pool() -> None:
+    """Close all pooled PostgreSQL connections cleanly (useful in tests/shutdown)."""
+    with _PG_POOL_LOCK:
+        for pool in _PG_POOLS.values():
+            for raw_conn, _ in pool:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+        _PG_POOLS.clear()
+
+
 class _PGConnectionWrapper:
-    """SQLite-compatible connection facade over psycopg 3 connection."""
+    """SQLite-compatible pooled connection facade over psycopg 3 connection."""
 
     is_postgres: bool = True
 
-    def __init__(self, raw_conn: Any) -> None:
+    def __init__(self, raw_conn: Any, *, url: str = "", from_pool: bool = False) -> None:
         self._conn = raw_conn
+        self._url = url
+        self._from_pool = from_pool
+        self._used_in_tx = False
+        self._broken = False
 
     def execute(self, sql: str, params: Any = None) -> _PGCursorWrapper:
         has_params = params is not None and (not isinstance(params, (list, tuple, dict)) or len(params) > 0)
         pg_sql, expects_returning_id = translate_sqlite_to_postgres(sql, has_params=has_params)
-        cur = self._conn.cursor()
-        if has_params:
-            cur.execute(pg_sql, tuple(params) if not isinstance(params, dict) else params)
-        else:
-            cur.execute(pg_sql)
-        return _PGCursorWrapper(cur, expects_returning_id=expects_returning_id)
+        try:
+            cur = self._conn.cursor()
+            if has_params:
+                cur.execute(pg_sql, tuple(params) if not isinstance(params, dict) else params)
+            else:
+                cur.execute(pg_sql)
+            self._used_in_tx = True
+            return _PGCursorWrapper(cur, expects_returning_id=expects_returning_id)
+        except Exception as exc:
+            # If a warm pooled socket was closed remotely by Neon scale-to-zero before our first query,
+            # transparently open a fresh connection and retry once.
+            is_conn_err = HAS_PSYCOPG and isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+            if is_conn_err and self._from_pool and not self._used_in_tx and self._url:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = _open_fresh_pg_raw(self._url)
+                self._from_pool = False
+                cur = self._conn.cursor()
+                if has_params:
+                    cur.execute(pg_sql, tuple(params) if not isinstance(params, dict) else params)
+                else:
+                    cur.execute(pg_sql)
+                self._used_in_tx = True
+                return _PGCursorWrapper(cur, expects_returning_id=expects_returning_id)
+            if is_conn_err:
+                self._broken = True
+            raise
 
     def raw_cursor(self) -> Any:
+        self._used_in_tx = True
         return self._conn.cursor()
 
     def commit(self) -> None:
         self._conn.commit()
 
     def rollback(self) -> None:
-        self._conn.rollback()
+        if not self._conn.closed and not self._conn.broken:
+            self._conn.rollback()
 
     def close(self) -> None:
-        self._conn.close()
+        if self._url:
+            _release_pg_raw(self._url, self._conn, discard=self._broken)
+        else:
+            self._conn.close()
 
 
 def get_storage_backend_name(db_path: Path | None = None) -> str:
@@ -700,20 +801,12 @@ def _connect_postgres() -> _PGConnectionWrapper:
             "Install it with: pip install 'psycopg[binary]>=3.2.0'"
         )
     url = get_database_url()
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    kwargs: dict[str, Any] = {
-        "row_factory": _dual_row_factory,
-        "connect_timeout": 10,
-    }
-    if "sslmode=" not in (parsed.query or "").lower() and host not in ("localhost", "127.0.0.1", "::1", ""):
-        kwargs["sslmode"] = "require"
-    raw_conn = psycopg.connect(url, **kwargs)
-    return _PGConnectionWrapper(raw_conn)
+    raw_conn, from_pool = _acquire_pg_raw(url)
+    return _PGConnectionWrapper(raw_conn, url=url, from_pool=from_pool)
 
 
 def get_connection(db_path: Path | None = None) -> Any:
-    """Return either a PostgreSQL wrapper (when DATABASE_URL is set and db_path is None) or SQLite connection."""
+    """Return either a pooled PostgreSQL wrapper (when DATABASE_URL is set and db_path is None) or SQLite connection."""
     if db_path is None and is_postgres_configured():
         return _connect_postgres()
     target = db_path or DB_PATH
@@ -731,7 +824,11 @@ def db_session(db_path: Path | None = None) -> Iterator[Any]:
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            if getattr(conn, "is_postgres", False):
+                conn._broken = True
         raise
     finally:
         conn.close()
@@ -764,6 +861,8 @@ def _detect_platform(notes: str, theatre: str) -> str:
         return "bookmyshow"
     if "district" in low:
         return "district"
+    if "cinepolis" in low or "cinépolis" in low:
+        return "cinepolis"
     tlow = (theatre or "").lower()
     if "home" in tlow or "ott" in tlow:
         return "ott"
@@ -812,6 +911,68 @@ def _backfill_movie_visits(conn: Any) -> None:
         )
 
 
+def _upgrade_sqlite_ticket_portal_checks(conn: sqlite3.Connection) -> None:
+    """Recreate SQLite ticket tables if they still have the legacy 2-portal CHECK constraint."""
+    for tbl, new_ddl, cols in (
+        (
+            "ticket_portal_connections",
+            """
+            CREATE TABLE ticket_portal_connections__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
+                connected INTEGER NOT NULL DEFAULT 0,
+                account_email TEXT NOT NULL DEFAULT '',
+                default_city TEXT NOT NULL DEFAULT '',
+                auto_mark_watched INTEGER NOT NULL DEFAULT 1,
+                auto_remove_watchlist INTEGER NOT NULL DEFAULT 1,
+                sync_token TEXT NOT NULL UNIQUE,
+                connected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_synced_at TEXT NOT NULL DEFAULT '',
+                UNIQUE(user_id, portal)
+            )
+            """,
+            "id, user_id, portal, connected, account_email, default_city, auto_mark_watched, auto_remove_watchlist, sync_token, connected_at, last_synced_at",
+        ),
+        (
+            "ticket_sync_events",
+            """
+            CREATE TABLE ticket_sync_events__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                portal TEXT NOT NULL CHECK (portal IN ('bookmyshow', 'district', 'cinepolis')),
+                booking_id TEXT NOT NULL DEFAULT '',
+                movie_id INTEGER REFERENCES movies(id) ON DELETE SET NULL,
+                movie_title TEXT NOT NULL,
+                theatre_location TEXT NOT NULL DEFAULT '',
+                show_date TEXT NOT NULL DEFAULT '',
+                show_time TEXT NOT NULL DEFAULT '',
+                seats TEXT NOT NULL DEFAULT '',
+                ticket_count INTEGER NOT NULL DEFAULT 1,
+                money_spent REAL NOT NULL DEFAULT 0.0,
+                currency TEXT NOT NULL DEFAULT 'INR',
+                source_channel TEXT NOT NULL DEFAULT 'receipt_paste',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            "id, user_id, portal, booking_id, movie_id, movie_title, theatre_location, show_date, show_time, seats, ticket_count, money_spent, currency, source_channel, created_at",
+        ),
+    ):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (tbl,),
+        ).fetchone()
+        if row and row["sql"] and "cinepolis" not in row["sql"].lower():
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}__new")
+            conn.execute(new_ddl)
+            conn.execute(f"INSERT INTO {tbl}__new ({cols}) SELECT {cols} FROM {tbl}")
+            conn.execute(f"DROP TABLE {tbl}")
+            conn.execute(f"ALTER TABLE {tbl}__new RENAME TO {tbl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_conn_user ON ticket_portal_connections(user_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_conn_token ON ticket_portal_connections(sync_token);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_events_user ON ticket_sync_events(user_id, created_at DESC);")
+
+
 def _migrate_sqlite_tables(conn: sqlite3.Connection) -> None:
     existing_users = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
     if "avatar_url" not in existing_users:
@@ -839,6 +1000,7 @@ def _migrate_sqlite_tables(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_industry ON movies(industry);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_status ON movies(release_status);")
 
+    _upgrade_sqlite_ticket_portal_checks(conn)
     _backfill_movie_visits(conn)
 
 
@@ -951,11 +1113,66 @@ def _bootstrap_postgres_from_seed_sqlite(pg_conn: _PGConnectionWrapper, seed_pat
     return imported_movies
 
 
+def _upgrade_postgres_ticket_portal_checks(raw_cur: Any) -> None:
+    """Idempotently expand portal CHECK constraints on live Postgres tables to include cinepolis."""
+    for tbl in ("ticket_portal_connections", "ticket_sync_events"):
+        raw_cur.execute(
+            """
+            SELECT conname, pg_get_constraintdef(oid) AS def
+            FROM pg_constraint
+            WHERE conrelid = to_regclass(%s) AND contype = 'c'
+            """,
+            (f"public.{tbl}",),
+        )
+        for row in raw_cur.fetchall():
+            cdef = (row["def"] or "").lower()
+            if "portal" in cdef and "cinepolis" not in cdef:
+                cname = row["conname"]
+                raw_cur.execute(f'ALTER TABLE {tbl} DROP CONSTRAINT IF EXISTS "{cname}"')
+                raw_cur.execute(
+                    f"ALTER TABLE {tbl} ADD CONSTRAINT {tbl}_portal_check "
+                    f"CHECK (portal IN ('bookmyshow', 'district', 'cinepolis'))"
+                )
+
+
 def _init_postgres(pg_conn: _PGConnectionWrapper) -> None:
     raw_cur = pg_conn.raw_cursor()
+    # Fast-path on warm/subsequent Vercel cold starts: avoid 30+ sequential DDL & backfill
+    # round-trips when the latest schema & catalog are already initialized in PostgreSQL.
+    raw_cur.execute(
+        """
+        SELECT
+            to_regclass('public.gmail_oauth_connections') IS NOT NULL AS has_latest_table,
+            to_regclass('public.movies') IS NOT NULL AS has_movies_table,
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'avatar_data'
+            ) AS has_avatar_col,
+            EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = to_regclass('public.ticket_portal_connections')
+                  AND contype = 'c'
+                  AND LOWER(pg_get_constraintdef(oid)) LIKE '%cinepolis%'
+            ) AS has_cinepolis_check
+        """
+    )
+    chk = raw_cur.fetchone()
+    if (
+        chk
+        and chk["has_latest_table"]
+        and chk["has_movies_table"]
+        and chk["has_avatar_col"]
+        and chk["has_cinepolis_check"]
+    ):
+        raw_cur.execute("SELECT EXISTS (SELECT 1 FROM movies) AS has_movies")
+        mchk = raw_cur.fetchone()
+        if mchk and mchk["has_movies"]:
+            return
+
     for stmt in POSTGRES_SCHEMA_STATEMENTS:
         raw_cur.execute(stmt)
     raw_cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data TEXT NOT NULL DEFAULT ''")
+    _upgrade_postgres_ticket_portal_checks(raw_cur)
     _bootstrap_postgres_from_seed_sqlite(pg_conn)
     _backfill_movie_visits(pg_conn)
 
